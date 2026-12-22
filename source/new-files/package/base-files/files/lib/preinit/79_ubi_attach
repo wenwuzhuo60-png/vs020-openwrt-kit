@@ -1,0 +1,16 @@
+#!/bin/sh
+# Preinit: ensure /dev tmpfs + ubi_ctrl misc node, attach UBI on rootfs_data
+# (mtd5), and create ubi char nodes so mount_root can mount the ubifs overlay.
+do_ubi_attach() {
+	[ -d /sys/class/mtd/mtd5 ] || return 0
+	# /dev is read-only squashfs here -> mount a tmpfs (no mountpoint applet)
+	grep -q " /dev " /proc/mounts || mount -t tmpfs -o mode=0755,size=512k tmpfs /dev 2>/dev/null || true
+	# ubiattach talks to the UBI control misc device (10:256)
+	[ -e /dev/ubi_ctrl ] || mknod /dev/ubi_ctrl c 10 256 2>/dev/null || true
+	[ -d /sys/class/ubi/ubi0 ] || ubiattach -m 5 >/dev/null 2>&1 || true
+	# char nodes for ubi0 and its first volume
+	[ -e /dev/ubi0 ]   || mknod /dev/ubi0   c 251 0 2>/dev/null || true
+	[ -e /dev/ubi0_0 ] || mknod /dev/ubi0_0 c 251 1 2>/dev/null || true
+	sleep 1
+}
+boot_hook_add preinit_main do_ubi_attach
