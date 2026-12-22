@@ -1,0 +1,12 @@
+--- a/arch/arm/Makefile
++++ b/arch/arm/Makefile
+@@ -160,6 +160,9 @@
+ # during boot, and this offset is critical to the functioning of
+ # kexec-tools.
+ textofs-y	:= 0x00008000
++# EN7523/VS020: kernel loadaddr is 0x80088000 = PHYS_OFFSET(0x80000000)+0x88000;
++# TEXT_OFFSET must equal loadaddr-PHYS_OFFSET or the kernel runs 512KB off and hangs.
++textofs-$(CONFIG_ARCH_AIROHA) := 0x00088000
+ # RTD1195 has Boot ROM at start of address space
+ textofs-$(CONFIG_ARCH_REALTEK)  := 0x00108000
+ # SA1111 DMA bug: we don't want the kernel to live in precious DMA-able memory
