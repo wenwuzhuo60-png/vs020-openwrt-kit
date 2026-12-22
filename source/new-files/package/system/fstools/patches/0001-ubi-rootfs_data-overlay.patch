@@ -1,0 +1,33 @@
+--- a/libfstools/volume.c
++++ b/libfstools/volume.c
+@@ -40,6 +40,19 @@
+ 	struct volume *v;
+ 	struct driver *d;
+ 
++	/* Narrow fix: for rootfs_data prefer ubi driver so that a UBI
++	 * volume on the SPI-NAND rootfs_data partition is picked over
++	 * the bare mtd device. */
++	if (!strcmp(name, "rootfs_data")) {
++		list_for_each_entry(d, &drivers, list) {
++			if (d->find && !strcmp(d->name, "ubi")) {
++				v = d->find(name);
++				if (v)
++					return v;
++			}
++		}
++	}
++
+ 	list_for_each_entry(d, &drivers, list) {
+ 		if (d->find) {
+ 			v = d->find(name);
+--- a/libfstools/ubi.c
++++ b/libfstools/ubi.c
+@@ -171,7 +171,7 @@
+ 
+ static struct driver ubi_driver = {
+ 	.name = "ubi",
+-	.priority = 20,
++	.priority = 5,
+ 	.find = ubi_volume_find,
+ 	.init = ubi_volume_init,
+ 	.identify = ubi_volume_identify,
