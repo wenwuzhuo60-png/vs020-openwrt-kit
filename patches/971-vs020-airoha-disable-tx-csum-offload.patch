@@ -1,0 +1,21 @@
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -4024,8 +4024,16 @@
+ 	netdev->max_mtu = AIROHA_MAX_MTU;
+ 	netdev->watchdog_timeo = 5 * HZ;
+ 	netdev->hw_features = AIROHA_HW_FEATURES | NETIF_F_LRO;
+-	netdev->features |= AIROHA_HW_FEATURES;
+-	netdev->vlan_features = AIROHA_HW_FEATURES;
++	/* VS020: EN7523 QDMA 的 TX 校验和卸载在带 DSA tag 经 MT7530 出口的
++	 * 本地帧上算错，电脑收不到 SYN-ACK / DHCP ACK（SSH/HTTP/DHCP 全不通），
++	 * 而软件算校验和的 ICMP 和经 NAT 改写的转发流量正常。EN7523 上关掉
++	 * TX csum/TSO，交回内核软件计算。
++	 */
++	if (eth->soc->version == 0x7523)
++		netdev->hw_features &= ~(NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM |
++					 NETIF_F_TSO | NETIF_F_TSO6);
++	netdev->features |= netdev->hw_features & ~NETIF_F_LRO;
++	netdev->vlan_features = netdev->features;
+ 	SET_NETDEV_DEV(netdev, eth->dev);
+ 
+ 	/* reserve hw queues for HTB offloading.
