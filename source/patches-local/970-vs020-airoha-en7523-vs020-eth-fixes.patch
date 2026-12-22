@@ -1,0 +1,233 @@
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -34,7 +34,12 @@
+ #define AIROHA_FE_MC_MAX_VLAN_TABLE	64
+ #define AIROHA_FE_MC_MAX_VLAN_PORT	16
+ #define AIROHA_NUM_TX_IRQ		2
+-#define AIROHA_RX_HEADROOM		(NET_SKB_PAD + NET_IP_ALIGN)
++/* EN7523 QDMA truncates the RX DMA address to a 64B boundary: with the
++ * upstream headroom (NET_SKB_PAD + NET_IP_ALIGN = 66) the DMA started at
++ * page+64, i.e. 2 bytes before e->buf, shifting every RX frame by 2 bytes.
++ * Keep the buffer 64-byte aligned so the DMA start equals e->buf.
++ */
++#define AIROHA_RX_HEADROOM		ALIGN(NET_SKB_PAD + NET_IP_ALIGN, 64)
+ #define AIROHA_RX_LEN(_n)		((_n) - AIROHA_RX_HEADROOM)
+ #define HW_DSCP_NUM			2048
+ #define IRQ_QUEUE_LEN(_n)		((_n) ? 1024 : 2048)
+@@ -576,6 +581,7 @@
+ 	void __iomem *regs;
+ 
+ 	int users;
++	u16 num_tx_rings;	/* VS020: rings backed by hw */
+ 
+ 	struct airoha_irq_bank irq_banks[AIROHA_MAX_NUM_IRQ_BANKS];
+ 
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -625,6 +625,28 @@
+ 	airoha_fe_vip_setup(eth);
+ 	airoha_fe_pse_ports_init(eth);
+ 
++	/* EN7523: PSE shared pool is 0x500 pages (vendor fe_core sets 0x500 in
++	 * pse_set_total_page). The generic OQ reservation accounting sums to
++	 * more pages than the pool, which makes the computed HTHD/MTHD wrap
++	 * negative and starves the PSE. Recompute the share thresholds from a
++	 * zero reservation base so they stay inside the pool.
++	 */
++	if (eth->soc->version == 0x7523) {
++		const u32 fq_limit = 0x500;
++		u32 mthd = fq_limit - 0x100;
++
++		airoha_fe_rmw(eth, PSE_FQ_CFG, PSE_FQ_LIMIT_MASK,
++			      FIELD_PREP(PSE_FQ_LIMIT_MASK, fq_limit));
++		airoha_fe_rmw(eth, REG_FE_PSE_BUF_SET, PSE_ALLRSV_MASK, 0);
++		airoha_fe_rmw(eth, REG_PSE_SHARE_USED_THD,
++			      PSE_SHARE_USED_HTHD_MASK |
++			      PSE_SHARE_USED_MTHD_MASK,
++			      FIELD_PREP(PSE_SHARE_USED_HTHD_MASK, fq_limit - 0x20) |
++			      FIELD_PREP(PSE_SHARE_USED_MTHD_MASK, mthd));
++		airoha_fe_rmw(eth, REG_FE_PSE_BUF_SET, PSE_SHARE_USED_LTHD_MASK,
++			      FIELD_PREP(PSE_SHARE_USED_LTHD_MASK, (3 * mthd) >> 2));
++	}
++
+ 	airoha_fe_set(eth, REG_GDM_MISC_CFG,
+ 		      GDM2_RDM_ACK_WAIT_PREF_MASK |
+ 		      GDM2_CHN_VLD_MODE_MASK);
+@@ -967,7 +989,13 @@
+ 			u32 msg0 = le32_to_cpu(READ_ONCE(desc->msg0));
+ 			u32 sptag = FIELD_GET(QDMA_ETH_RXMSG_SPTAG, msg0);
+ 
+-			if (sptag < ARRAY_SIZE(port->dsa_meta) &&
++			/* EN7523: the PPE does not report the source port in
++			 * the descriptor (sptag is always 0) and leaves the
++			 * MT7530 in-band tag in the frame, so let the DSA
++			 * tagger (mtk_tag_rcv) parse it from the frame.
++			 */
++			if (eth->soc->version != 0x7523 &&
++			    sptag < ARRAY_SIZE(port->dsa_meta) &&
+ 			    port->dsa_meta[sptag])
+ 				skb_dst_set_noref(q->skb,
+ 						  &port->dsa_meta[sptag]->dst);
+@@ -1180,7 +1208,7 @@
+ 				continue;
+ 
+ 			netdev = netdev_from_priv(dev);
+-			for (j = 0; j < netdev->num_tx_queues; j++) {
++			for (j = 0; j < netdev->real_num_tx_queues; j++) {
+ 				if (airoha_qdma_get_txq(qdma, j) != qid)
+ 					continue;
+ 
+@@ -1781,7 +1809,7 @@
+ 			    struct airoha_eth *eth,
+ 			    struct airoha_qdma *qdma)
+ {
+-	int err, id = qdma - &eth->qdma[0];
++	int err, id = qdma - &eth->qdma[0], i;
+ 	const char *res;
+ 
+ 	qdma->eth = eth;
+@@ -1810,7 +1838,29 @@
+ 	if (err)
+ 		return err;
+ 
+-	return airoha_qdma_hw_init(qdma);
++	err = airoha_qdma_hw_init(qdma);
++	if (err)
++		return err;
++
++	/* VS020: the QDMA only decodes the rings its silicon implements;
++	 * the others read back the bus poison value and their doorbells are
++	 * dropped. A frame queued on such a ring is never transmitted nor
++	 * completed, which wedges the BQL state of its net_device TX queue
++	 * for good. Count the real rings and never advertise the others.
++	 */
++	qdma->num_tx_rings = 0;
++	for (i = 0; i < AIROHA_NUM_TX_RING; i++) {
++		if (airoha_qdma_rr(qdma, REG_TX_CPU_IDX(i)) == 0xdeadbeef)
++			break;
++		qdma->num_tx_rings++;
++	}
++	if (!qdma->num_tx_rings)
++		qdma->num_tx_rings = AIROHA_NUM_TX_RING;
++
++	dev_info(eth->dev, "qdma%d: %u TX rings implemented\n",
++		 id, qdma->num_tx_rings);
++
++	return 0;
+ }
+ 
+ static void airoha_qdma_cleanup(struct airoha_eth *eth,
+@@ -2524,6 +2574,11 @@
+ 	return 0;
+ }
+ 
++static u16 airoha_eth_num_tx_rings(struct airoha_eth *eth)
++{
++	return eth->qdma[0].num_tx_rings ? : AIROHA_NUM_TX_RING;
++}
++
+ static u16 airoha_dev_select_queue(struct net_device *netdev,
+ 				   struct sk_buff *skb,
+ 				   struct net_device *sb_dev)
+@@ -2537,11 +2592,17 @@
+ 	 * skb priority.
+ 	 */
+ 	channel = netdev_uses_dsa(netdev) ? skb_get_queue_mapping(skb) : port->id;
+-	channel = channel % AIROHA_NUM_QOS_CHANNELS;
++	/* VS020: only the channel 0 TX rings are populated by the QDMA.
++	 * Rings 8..31 read back 0xdeadbeef and their doorbells are dropped,
++	 * so a frame queued there is never transmitted nor completed and the
++	 * BQL state of its netdev TX queue stays wedged for good.
++	 */
++	channel = channel % max_t(u16, 1, airoha_eth_num_tx_rings(dev->eth) /
++					 AIROHA_NUM_QOS_QUEUES);
+ 	queue = skb->priority % AIROHA_NUM_QOS_QUEUES;
+ 	queue = channel * AIROHA_NUM_QOS_QUEUES + queue;
+ 
+-	return queue < netdev->num_tx_queues ? queue : 0;
++	return queue < netdev->real_num_tx_queues ? queue : 0;
+ }
+ 
+ static u32 airoha_get_dsa_tag(struct sk_buff *skb, struct net_device *dev)
+@@ -2574,6 +2635,13 @@
+ 		tag &= ~(MTK_HDR_XMIT_TAGGED_TPID_88A8 << 8);
+ 		break;
+ 	default:
++		/* EN7523: the PPE does not re-insert the MTK tag from the TX
++		 * descriptor (SP_TAG) and the MT7530 expects it in-band, so
++		 * keep the 4-byte tag inline and report tag 0 to the QDMA.
++		 */
++		if (((struct airoha_gdm_dev *)netdev_priv(dev))->eth->soc->version ==
++		    0x7523)
++			return 0;
+ 		/* PPE module requires untagged DSA packets to work properly,
+ 		 * so move DSA tag to DMA descriptor.
+ 		 */
+@@ -3960,8 +4028,13 @@
+ 	netdev->vlan_features = AIROHA_HW_FEATURES;
+ 	SET_NETDEV_DEV(netdev, eth->dev);
+ 
+-	/* reserve hw queues for HTB offloading */
+-	err = netif_set_real_num_tx_queues(netdev, AIROHA_NUM_TX_RING);
++	/* reserve hw queues for HTB offloading.
++	 * VS020: never advertise TX queues without a backing ring, see
++	 * airoha_dev_select_queue().
++	 */
++	err = netif_set_real_num_tx_queues(netdev,
++					   min_t(u16, AIROHA_NUM_TX_RING,
++						 airoha_eth_num_tx_rings(eth)));
+ 	if (err)
+ 		return err;
+ 
+@@ -4468,6 +4541,42 @@
+ 	},
+ };
+ 
++static int airoha_en7523_get_dev_from_sport(struct airoha_qdma_desc *desc,
++					    u16 *port, u16 *dev)
++{
++	u32 sport = FIELD_GET(QDMA_ETH_RXMSG_SPORT_MASK,
++			      le32_to_cpu(READ_ONCE(desc->msg1)));
++
++	*dev = 0;
++	switch (sport) {
++	case 0x8 ... 0xc:
++		*port = 0; /* GDM1 (LAN switch) */
++		break;
++	case 0x10 ... 0x14:
++		*port = 0; /* GDM1 */
++		break;
++	case 0x2 ... 0x4:
++		*port = sport - 1;
++		break;
++	case HSGMII_LAN_7581_PCIE1_SRCPORT:
++		*dev = 1;
++		fallthrough;
++	case HSGMII_LAN_7581_PCIE0_SRCPORT:
++		*port = 2; /* GDM3 */
++		break;
++	case HSGMII_LAN_7581_USB_SRCPORT:
++		*dev = 1;
++		fallthrough;
++	case HSGMII_LAN_7581_ETH_SRCPORT:
++		*port = 3; /* GDM4 */
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
+ static const struct airoha_eth_soc_data en7523_soc_data = {
+ 	.version = 0x7523,
+ 	.num_xsi_rsts = 0,
+@@ -4475,7 +4584,7 @@
+ 	.ops = {
+ 		.get_sport = airoha_en7581_get_sport,
+ 		.get_vip_port = airoha_en7581_get_vip_port,
+-		.get_dev_from_sport = airoha_en7581_get_dev_from_sport,
++		.get_dev_from_sport = airoha_en7523_get_dev_from_sport,
+ 	},
+ };
+ 
