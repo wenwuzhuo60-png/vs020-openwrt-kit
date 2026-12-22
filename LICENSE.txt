@@ -1,0 +1,17 @@
+VS020 开源刷机包 —— 许可说明
+================================
+
+1) 固件镜像 flash25.bin / flash25-fit.bin
+   基于 OpenWrt（https://openwrt.org）与 Linux 内核 6.18.66 构建。
+   OpenWrt 及 Linux 内核均采用 GNU General Public License v2 (GPL-2.0) 授权。
+   本包随附的内核修改（patches/970-*.patch、patches/971-*.patch）同样以 GPL-2.0 发布。
+   完整对应源码可从 OpenWrt 官方源码仓库及本机 WSL 构建树
+   ~/openwrt-src/openwrt 获取。
+
+2) 刷机脚本 flash25_flash.py / tftp_server.py / 一键刷机.bat
+   MIT License —— 可自由使用、复制、修改、合并、发布、再许可及/或销售，
+   无需署名（自愿保留出处即可）。软件按“现状”提供，不附带任何担保。
+
+3) 其他
+   - 本机刷机包内所有设备相关修改仅针对 VS020（EN7523/EN7562C + MT7916 + MT7530）。
+   - 刷机有风险：操作前请自行确认文件校验值并确保刷写期间不断电。
