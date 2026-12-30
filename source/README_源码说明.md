@@ -1,50 +1,71 @@
-# 源码改动说明（VS020 开源刷机包）
+# VS020 源码改动说明
 
-本目录收齐了为让 VS020 正常工作所做的**全部自制内核/驱动/系统改动**（其余都是上游 OpenWrt 原样）。
-完整构建树在WSL：`~/openwrt-src/openwrt`（OpenWrt Snapshot，Linux 6.18.66）。
+最后更新：2026-12-29
 
-## 1. `patches-local/` —— target/linux/airoha/patches-6.18/ 下的自制/新增内核补丁
+本目录记录 VS020（EN7523/EN7562C + MT7916 + MT7530）OpenWrt 6.18.71 移植版本相对上游源码的改动。构建基线为 OpenWrt Snapshot（Linux 6.18.71，目标 `airoha/en7523`）。完整构建树不随本包分发，可按以下目录说明在本地 OpenWrt 构建环境中复现。
 
-| 补丁 | 解决的问题 |
+## 1. 内核补丁：`patches/`（与 `patches-local/` 同步）
+
+目标路径：`target/linux/airoha/patches-6.18/`
+
+| 补丁 | 作用 |
 |---|---|
-| `930-43-...-net-dsa-mt7530-Add-EN7523-support.patch` | 给 DSA mt7530-mmio 驱动加 EN7523 交换机兼容项（MT7530 交换芯片可驱动） |
-| `931-airoha-en7523-probe-order.patch` | airoha_eth 驱动按子节点 probe（eth-mac 顺序），EN7523 才能正确注册网口 |
-| `934-arch-arm-en7523-text-offset.patch` | ARM `TEXT_OFFSET=0x88000`，与加载地址 0x80088000 对齐，否则内核跑偏 512KB 直接挂 |
-| `950-airoe-en7523-support.patch` | airoha_eth 加 EN7523 soc_data（version=0x7523、1 个 PPE、xsi reset 数 0 等） |
-| `962-airoha-en7523-rx-wholepage.patch` | RX 一个描述符用整页，修 page_pool 引用计数下溢（大流量/久跑后断网、pool 损坏） |
-| `970-vs020-airoha-en7523-vs020-eth-fixes.patch` | EN7523 QDMA 把 RX DMA 地址截断到 64B 边界造成的 RX 帧错位（headroom 对齐到 64B 等） |
-| `971-vs020-airoha-disable-tx-csum-offload.patch` | **关键**：EN7523 QDMA 带 DSA tag 的本地帧 TX 校验和/TSO 硬件卸载算错 → SSH/HTTP/DHCP 电脑侧全不通；EN7523 上关掉 `NETIF_F_IP_CSUM/IPv6_CSUM/TSO/TSO6` 交回软件算 |
+| 930-43 | DSA mt7530-mmio 增加 EN7523 支持 |
+| 931 | airoha_eth 按子节点 probe，正确注册网口 |
+| 934 | ARM `TEXT_OFFSET=0x88000`，对齐加载地址 `0x80088000` |
+| 950 | airoha_eth 增加 EN7523 soc_data |
+| 962 | RX 一描述符整页，修复 page_pool 引用计数下溢 |
+| 970 | EN7523 QDMA RX DMA 64B 对齐、headroom 68 等修复 |
+| 971 | EN7523 关闭 TX checksum/TSO offload |
+| 972 | EN7523 PPE 硬件 NAT / flow offload |
+| 975 | MediaTek PCIe 根端口 quirk |
+| 976 | EN7523 NPU WiFi pkt pool |
+| 977 | NPU offload SoC 字段 |
+| 978 | NPU WLAN chip enum |
+| 979 | QDMA0 ring6 irq1 预留 NPU |
+| 980 | WED v1 移植（airoha_wed + mtk_wed 公共层）与 wired-only PPE 策略 |
+| 981 | WiFi fastpath 多缓冲（1024+470）RX 拼包直发无线分支 |
 
-> 另外被**禁用（移到 .disabled_* 目录）**的上游补丁：`930-46 en7523-introduce-pcs`、`930-47 pcs SGMII/PON serdes`、`930-48 restrict SGMII`、`930-49 USB/PCIe/XSI serdes`、`930-51 PON 1000Base-X`（EN7523 用不到 PCS，冲突，已删除；见 `changes.diff`）。
+980 的基线：Linux 6.18.66 + `generic/backport-6.18` + `generic/pending-6.18` + `generic/hack-6.18` + `airoha/patches-6.18` 930–979；981 叠加在 980 之上。
 
-## 2. `modified-files/` —— 改过的既有文件（原样复制，diff 见 `changes.diff`）
+## 2. `modified-files/`
 
-| 文件 | 改了什么 |
-|---|---|
-| `target/linux/airoha/dts/en7523-vs020.dts` | 把 `reservearea` 改成独立的 `eeprom` 分区（0x6e0c000，带 `nvmem-cells`），MT7916 校准 EEPROM 正确读到（否则 WiFi 起不来） |
-| `target/linux/airoha/dts/en7523.dtsi` | 给 NPU 预留内存节点加 label（供驱动引用 npu_binary/flag/pkt/phyaddr/rxdesc） |
-| `target/linux/airoha/en7523/config-6.18` | 开 `NET_DSA`、`NET_DSA_MT7530_MMIO`、`NET_DSA_TAG_MTK`、CMA（32MB）等 |
-| `target/linux/airoha/image/Makefile` | EN7523 内核 loadaddr 0x80200000 → **0x80088000** |
-| `target/linux/airoha/image/en7523.mk` | VS020 设备打包列表（ubi/kmod-mt7915e/fitblk 等顺序整理） |
-| `package/base-files/Makefile` | 去掉 base-files 版本号里的 REVISION 后缀，避免与 apk 版本校验不一致 |
+- `target/linux/airoha/dts/en7523-vs020.dts`、`en7523.dtsi`：VS020 设备树（NPU/WED 节点、EEPROM 分区等）
+- `target/linux/airoha/en7523/config-6.18`：DSA、PPE、WED、NPU、CMA、内存配置
+- `target/linux/airoha/image/Makefile`、`en7523.mk`：加载地址与镜像打包
+- `package/base-files/Makefile`：去掉 REVISION 后缀
+- `package/kernel/mt76/Makefile`：指向本地 mt76 源码目录（复现时改为解压后的 mt76 路径）
 
-## 3. `new-files/` —— 新增文件（原路径结构保留）
+## 3. `new-files/`
 
-| 文件 | 作用 |
-|---|---|
-| `package/base-files/files/lib/preinit/79_ubi_attach` | preinit 阶段挂 tmpfs /dev、mknod ubi_ctrl、`ubiattach -m 5` 挂 rootfs_data 的 UBI 卷，让 overlay（UBIFS）能用、配置持久化 |
-| `package/system/fstools/patches/0001-ubi-rootfs_data-overlay.patch` | fstools 优先用 ubi 驱动识破 rootfs_data（UBI 卷 overlay） |
-| `package/utils/cgi-io/Makefile` | cgi-io 包 Makefile（配合 LuCI 上传/恢复用，GPLv2） |
-| `target/linux/airoha/files/drivers/net/dsa/mt7530.h` | 随 mt7530 EN7523 支持引入的交换机头文件（MAT/寄存器定义等，30KB） |
+- `package/base-files/files/lib/preinit/79_ubi_attach`：开机 attach mtd5/mtd11 UBI；首次启动若 mtd11 为空片则自动格式化并创建 `overlay_extra` 卷，已有 UBI 保持不变
+- `package/system/fstools/patches/0001-ubi-rootfs_data-overlay.patch`：fstools 识别 UBI overlay
+- `package/utils/cgi-io/Makefile`：cgi-io 包定义
+- `target/linux/airoha/files/drivers/net/dsa/mt7530.h`：mt7530 EN7523 寄存器/头文件
 
-## 4. 如何复现固件
+## 4. `mt76/`
 
-1. 准备 OpenWrt 源码快照（含 `target/linux/airoha`，内核 6.18.66）；
-2. 应用本目录：`patches-local/*` → `target/linux/airoha/patches-6.18/`；`modified-files/*`、`new-files/*` 按相同相对路径覆盖/放入构建树；删除上述 5 个 930-46..51 补丁；
-3. `make -j8 target/linux/compile && make -j8 target/linux/install`（增量），产物在 `bin/targets/airoha/en7523/`：
-   - `...-squashfs-sysupgrade.bin`（9437440B = `flash25.bin`）
-   - `flash25-fit.bin` = `dd if=flash25.bin bs=1 count=3801088`（只要 FIT 部分）
+`mt76-vs020-wed-npu-src.tar.gz` 为适配 WED/NPU 的 mt76 源码快照（上游基线提交 `b9d8ff7317348f9ea4b1e205f7f77fa1b4351999`），包含：
 
-## 5. 许可
+- MT7916 legacy NPU RX support for EN7523
+- mt7915: adapt WED PPE check to 5-arg kernel API
+- mt7915: allow EN7523 scratch hostadpt ring pointers during NPU init
+- NPU RX 调试计数/采样与初始化失败步骤
 
-上述改动基于 OpenWrt / Linux（GPL-2.0），以 GPL-2.0 发布。`changes.diff` 为相对构建树 git HEAD 的完整 diff（含被删的 5 个补丁）。
+## 5. 复现步骤（概述）
+
+1. 准备 OpenWrt Snapshot 源码树（Linux 6.18 系列，选择 `airoha/en7523` 目标）。
+2. 将 `patches/` 中的内核补丁应用到 `target/linux/airoha/patches-6.18/`。
+3. 将 `modified-files/` 与 `new-files/` 按相对路径覆盖到源码树。
+4. 解压 `mt76/mt76-vs020-wed-npu-src.tar.gz`，修改 `package/kernel/mt76/Makefile` 指向该源码目录。
+5. 使用 `config-6.18` 编译内核 FIT 与 rootfs；按需打包 `flash25.bin`。
+
+已构建产物：
+
+- `flash25-fit-wed-6.18.71-fastpath-multi.bin`：3,801,088 B，MD5 `62329e36d84b83f204a4b7cb4f44e386`
+- `rootfs_v3/flash26-rootfs-v3.bin`：13,500,416 B，MD5 `983e466e097349623bf565e1ad9de278`
+- `rootfs_v3/flash26-rootfs-v3-raw.squashfs`：5,427,534 B，MD5 `d6431f63483c4a5462f342084b7441b9`
+
+## 6. 许可
+
+OpenWrt / Linux 内核改动基于 GPL-2.0 发布；本包脚本基于 MIT 发布。

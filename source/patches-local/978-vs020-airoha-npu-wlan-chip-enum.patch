@@ -1,0 +1,23 @@
+From: VS020 local <local@localhost>
+Subject: [PATCH] net: airoha: npu: add WLAN chip model enum for MT7916
+
+---
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -111,6 +111,16 @@
+ 	u64 rsv;
+ 	u8 txwi[NPU_TXWI_LEN];
+ } __packed;
++
++enum airoha_npu_wlan_chip {
++	AIROHA_NPU_WLAN_NONE,
++	AIROHA_NPU_WLAN_MT7915,
++	AIROHA_NPU_WLAN_MT7915_DBDC,
++	AIROHA_NPU_WLAN_MT7916,
++	AIROHA_NPU_WLAN_MT7990,
++	AIROHA_NPU_WLAN_MT7992,
++	AIROHA_NPU_WLAN_MT7996,
++};
+ 
+ enum airoha_npu_wlan_set_cmd {
+ 	WLAN_FUNC_SET_WAIT_PCIE_ADDR,

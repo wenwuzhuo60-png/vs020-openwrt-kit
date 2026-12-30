@@ -1,0 +1,973 @@
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -134,6 +134,22 @@
+ 		return -EINVAL;
+ 	}
+ 
++	if (airoha_is_7523(eth)) {
++		/* cover base..base+15 in both LAN/WAN MAC range registers so the
++		 * PPE treats frames for bridge/WAN MACs as "for me".
++		 */
++		lmin &= ~0xf;
++		lmax = lmin | 0xf;
++		val = (addr[0] << 16) | (addr[1] << 8) | addr[2];
++		airoha_fe_wr(eth, REG_FE_WAN_MAC_H, val);
++		airoha_fe_wr(eth, REG_FE_MAC_LMIN(REG_FE_WAN_MAC_H), lmin);
++		airoha_fe_wr(eth, REG_FE_MAC_LMAX(REG_FE_WAN_MAC_H), lmax);
++		airoha_fe_wr(eth, REG_FE_LAN_MAC_H, val);
++		airoha_fe_wr(eth, REG_FE_MAC_LMIN(REG_FE_LAN_MAC_H), lmin);
++		airoha_fe_wr(eth, REG_FE_MAC_LMAX(REG_FE_LAN_MAC_H), lmax);
++		return 0;
++	}
++
+ 	reg = airoha_is_lan_gdm_dev(dev) ? REG_FE_LAN_MAC_H : REG_FE_WAN_MAC_H;
+ 	val = (addr[0] << 16) | (addr[1] << 8) | addr[2];
+ 	airoha_fe_wr(eth, reg, val);
+@@ -981,32 +997,49 @@
+ 		if (netdev_uses_dsa(netdev)) {
+ 			struct airoha_gdm_port *port = dev->port;
+ 
+-			/* PPE module requires untagged packets to work
+-			 * properly and it provides DSA port index via the
+-			 * DMA descriptor. Report DSA tag to the DSA stack
+-			 * via skb dst info.
+-			 */
+-			u32 msg0 = le32_to_cpu(READ_ONCE(desc->msg0));
+-			u32 sptag = FIELD_GET(QDMA_ETH_RXMSG_SPTAG, msg0);
+-
+-			/* EN7523: the PPE does not report the source port in
+-			 * the descriptor (sptag is always 0) and leaves the
+-			 * MT7530 in-band tag in the frame, so let the DSA
+-			 * tagger (mtk_tag_rcv) parse it from the frame.
+-			 */
+-			if (eth->soc->version != 0x7523 &&
+-			    sptag < ARRAY_SIZE(port->dsa_meta) &&
+-			    port->dsa_meta[sptag])
+-				skb_dst_set_noref(q->skb,
+-						  &port->dsa_meta[sptag]->dst);
++			if (airoha_is_7523(eth)) {
++				/* EN7523: source port is in msg1 bits24:20,
++				 * 0x10 | switch port; GDM STAG parsing strips
++				 * the in-band tag and reports it here.
++				 */
++				u32 m1 = le32_to_cpu(READ_ONCE(desc->msg1));
++				u32 sport = FIELD_GET(GENMASK(24, 20), m1);
++				u32 sptag = sport & 0xf;
++
++				if ((sport & 0x10) &&
++				    sptag < ARRAY_SIZE(port->dsa_meta) &&
++				    port->dsa_meta[sptag])
++					skb_dst_set_noref(q->skb,
++							  &port->dsa_meta[sptag]->dst);
++			} else {
++				/* PPE module requires untagged packets to work
++				 * properly and it provides DSA port index via the
++				 * DMA descriptor. Report DSA tag to the DSA stack
++				 * via skb dst info.
++				 */
++				u32 msg0 = le32_to_cpu(READ_ONCE(desc->msg0));
++				u32 sptag = FIELD_GET(QDMA_ETH_RXMSG_SPTAG, msg0);
++
++				if (sptag < ARRAY_SIZE(port->dsa_meta) &&
++				    port->dsa_meta[sptag])
++					skb_dst_set_noref(q->skb,
++							  &port->dsa_meta[sptag]->dst);
++			}
+ 		}
+ 
+-		hash = FIELD_GET(AIROHA_RXD4_FOE_ENTRY, msg1);
+-		if (hash != AIROHA_RXD4_FOE_ENTRY)
+-			skb_set_hash(q->skb, jhash_1word(hash, 0),
+-				     PKT_HASH_TYPE_L4);
+-
+-		reason = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
++		if (airoha_is_7523(eth)) {
++			hash = FIELD_GET(AIROHA_RXD4_EN7523_FOE_ENTRY, msg1);
++			if (hash != AIROHA_RXD4_EN7523_FOE_ENTRY)
++				skb_set_hash(q->skb, jhash_1word(hash, 0),
++					     PKT_HASH_TYPE_L4);
++			reason = FIELD_GET(AIROHA_RXD4_EN7523_PPE_CPU_REASON, msg1);
++		} else {
++			hash = FIELD_GET(AIROHA_RXD4_FOE_ENTRY, msg1);
++			if (hash != AIROHA_RXD4_FOE_ENTRY)
++				skb_set_hash(q->skb, jhash_1word(hash, 0),
++					     PKT_HASH_TYPE_L4);
++			reason = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
++		}
+ 		if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
+ 			airoha_ppe_check_skb(&eth->ppe->dev, q->skb, hash,
+ 					     false);
+@@ -1939,6 +1972,9 @@
+ 	if (err)
+ 		goto error;
+ 
++	if (airoha_is_7523(eth))
++		airoha_ppe_en7523_hw_init(eth);
++
+ 	set_bit(DEV_STATE_INITIALIZED, &eth->state);
+ 
+ 	return 0;
+@@ -2268,7 +2304,11 @@
+ 		return err;
+ 
+ 	/* It seems GDM3 and GDM4 needs SPORT enabled to correctly work */
+-	if (netdev_uses_dsa(netdev) || port->id > 2)
++	if (airoha_is_7523(qdma->eth) && netdev_uses_dsa(netdev))
++		/* stock firmware: STAG_EN | FC_EN | BIT(2) */
++		airoha_fe_set(qdma->eth, REG_GDM_INGRESS_CFG(port->id),
++			      GDM_STAG_EN_MASK | GDM_INGRESS_FC_EN_MASK | BIT(2));
++	else if (netdev_uses_dsa(netdev) || port->id > 2)
+ 		airoha_fe_set(qdma->eth, REG_GDM_INGRESS_CFG(port->id),
+ 			      GDM_STAG_EN_MASK);
+ 	else
+@@ -2635,13 +2675,6 @@
+ 		tag &= ~(MTK_HDR_XMIT_TAGGED_TPID_88A8 << 8);
+ 		break;
+ 	default:
+-		/* EN7523: the PPE does not re-insert the MTK tag from the TX
+-		 * descriptor (SP_TAG) and the MT7530 expects it in-band, so
+-		 * keep the 4-byte tag inline and report tag 0 to the QDMA.
+-		 */
+-		if (((struct airoha_gdm_dev *)netdev_priv(dev))->eth->soc->version ==
+-		    0x7523)
+-			return 0;
+ 		/* PPE module requires untagged DSA packets to work properly,
+ 		 * so move DSA tag to DMA descriptor.
+ 		 */
+@@ -4552,32 +4585,17 @@
+ static int airoha_en7523_get_dev_from_sport(struct airoha_qdma_desc *desc,
+ 					    u16 *port, u16 *dev)
+ {
+-	u32 sport = FIELD_GET(QDMA_ETH_RXMSG_SPORT_MASK,
++	u32 sport = FIELD_GET(GENMASK(24, 20),
+ 			      le32_to_cpu(READ_ONCE(desc->msg1)));
+ 
+ 	*dev = 0;
+ 	switch (sport) {
+-	case 0x8 ... 0xc:
+-		*port = 0; /* GDM1 (LAN switch) */
+-		break;
+ 	case 0x10 ... 0x14:
+-		*port = 0; /* GDM1 */
++		*port = 0; /* GDM1 (LAN switch) */
+ 		break;
+ 	case 0x2 ... 0x4:
+ 		*port = sport - 1;
+ 		break;
+-	case HSGMII_LAN_7581_PCIE1_SRCPORT:
+-		*dev = 1;
+-		fallthrough;
+-	case HSGMII_LAN_7581_PCIE0_SRCPORT:
+-		*port = 2; /* GDM3 */
+-		break;
+-	case HSGMII_LAN_7581_USB_SRCPORT:
+-		*dev = 1;
+-		fallthrough;
+-	case HSGMII_LAN_7581_ETH_SRCPORT:
+-		*port = 3; /* GDM4 */
+-		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -353,7 +353,7 @@
+ #define AIROHA_FOE_IB1_BIND_VPM			GENMASK(21, 20)
+ #define AIROHA_FOE_IB1_BIND_VLAN_LAYER		GENMASK(19, 16)
+ #define AIROHA_FOE_IB1_BIND_KEEPALIVE		BIT(15)
+-#define AIROHA_FOE_IB1_BIND_TIMESTAMP		GENMASK(14, 0)
++#define AIROHA_FOE_IB1_BIND_TIMESTAMP		GENMASK(15, 0)
+ 
+ #define AIROHA_FOE_IB2_DSCP			GENMASK(31, 24)
+ #define AIROHA_FOE_IB2_PORT_AG			GENMASK(23, 13)
+@@ -634,8 +634,12 @@
+ 	struct metadata_dst *dsa_meta[AIROHA_MAX_DSA_PORTS];
+ };
+ 
++/* VS020 (EN7523): RXD4 PPE fields: reason bits20:16, hash bits15:0 */
+ #define AIROHA_RXD4_PPE_CPU_REASON	GENMASK(20, 16)
+ #define AIROHA_RXD4_FOE_ENTRY		GENMASK(15, 0)
++/* EN7523 RXD4 PPE fields: reason bits19:15, hash bits14:0 */
++#define AIROHA_RXD4_EN7523_PPE_CPU_REASON	GENMASK(19, 15)
++#define AIROHA_RXD4_EN7523_FOE_ENTRY		GENMASK(14, 0)
+ 
+ struct airoha_ppe {
+ 	struct airoha_ppe_dev dev;
+@@ -740,6 +744,22 @@
+ 	return eth->soc->version == 0x7583;
+ }
+ 
++static inline bool airoha_is_7523(struct airoha_eth *eth)
++{
++	return eth->soc->version == 0x7523;
++}
++
++/* EN7523 FOE entries are 64 bytes: same layout as first 64 bytes of
++ * struct airoha_foe_entry; only the table stride differs.
++ */
++#define PPE_EN7523_ENTRY_SIZE		64
++
++static inline u32 airoha_ppe_entry_size(struct airoha_ppe *ppe)
++{
++	return airoha_is_7523(ppe->eth) ? PPE_EN7523_ENTRY_SIZE :
++					 PPE_ENTRY_SIZE;
++}
++
+ static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
+ {
+ 	struct airoha_qdma *qdma = q->qdma;
+@@ -773,6 +793,7 @@
+ 			  u16 hash, bool rx_wlan);
+ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data);
+ int airoha_ppe_init(struct airoha_eth *eth);
++void airoha_ppe_en7523_hw_init(struct airoha_eth *eth);
+ void airoha_ppe_deinit(struct airoha_eth *eth);
+ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);
+ u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe);
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -4,6 +4,7 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ 
++#include <linux/clk.h>
+ #include <linux/devcoredump.h>
+ #include <linux/devm-helpers.h>
+ #include <linux/firmware.h>
+@@ -12,6 +13,7 @@
+ #include <linux/of_platform.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/regmap.h>
++#include <linux/reset.h>
+ 
+ #include "airoha_eth.h"
+ 
+@@ -21,6 +23,8 @@
+ #define NPU_EN7581_7996_FIRMWARE_RV32		"airoha/en7581_MT7996_npu_rv32.bin"
+ #define NPU_AN7583_FIRMWARE_DATA		"airoha/an7583_npu_data.bin"
+ #define NPU_AN7583_FIRMWARE_RV32		"airoha/an7583_npu_rv32.bin"
++#define NPU_EN7523_FIRMWARE_DATA		"airoha/en7523_npu_data.bin"
++#define NPU_EN7523_FIRMWARE_RV32		"airoha/en7523_npu_rv32.bin"
+ #define NPU_EN7581_FIRMWARE_RV32_MAX_SIZE	0x200000
+ #define NPU_EN7581_FIRMWARE_DATA_MAX_SIZE	0x10000
+ #define NPU_DUMP_SIZE				512
+@@ -42,6 +46,17 @@
+ #define REG_CR_BOOT_CONFIG		(NPU_CLUSTER_BASE_ADDR + 0x004)
+ #define REG_CR_BOOT_BASE(_n)		(NPU_CLUSTER_BASE_ADDR + 0x020 + ((_n) << 2))
+ 
++/* NPU V1 (EN7523): 4 cores, no per-core watchdog */
++#define NPU_V1_CLUSTER_BASE_ADDR	0x308000
++#define NPU_V1_CR_PC_BASE_ADDR		0x308800
++#define REG_CR_BOOT_TRIGGER_V1		(NPU_V1_CLUSTER_BASE_ADDR + 0x000)
++#define REG_CR_BOOT_CONFIG_V1		(NPU_V1_CLUSTER_BASE_ADDR + 0x004)
++#define REG_CR_BOOT_BASE_V1(_n)		(NPU_V1_CLUSTER_BASE_ADDR + 0x020 + ((_n) << 2))
++#define NPU_V1_BOOT_READY		0xcccccccc
++#define NPU_V1_BOOT_POLL_US		10000
++#define NPU_V1_BOOT_TIMEOUT_US		(40 * USEC_PER_SEC)
++#define NPU_EN7523_CORES		4
++
+ #define NPU_MBOX_BASE_ADDR		0x30c000
+ 
+ #define REG_CR_MBOX_INT_STATUS		(NPU_MBOX_BASE_ADDR + 0x000)
+@@ -122,6 +137,9 @@
+ struct airoha_npu_soc_data {
+ 	struct airoha_npu_fw fw_rv32;
+ 	struct airoha_npu_fw fw_data;
++	bool npu_v1;
++	bool have_wdt;
++	int num_cores;
+ };
+ 
+ #define MBOX_MSG_FUNC_ID	GENMASK(14, 11)
+@@ -203,7 +221,7 @@
+ 	ret = regmap_read_poll_timeout_atomic(npu->regmap,
+ 					      REG_CR_MBQ0_CTRL(3) + offset,
+ 					      val, (val & MBOX_MSG_DONE),
+-					      100, 100 * MSEC_PER_SEC);
++					      100, 5 * MSEC_PER_SEC);
+ 	if (!ret && FIELD_GET(MBOX_MSG_STATUS, val) != NPU_MBOX_SUCCESS)
+ 		ret = -EINVAL;
+ 
+@@ -303,6 +321,86 @@
+ 					soc->fw_data.max_size);
+ }
+ 
++static int airoha_npu_boot_v1(struct airoha_npu *npu, phys_addr_t base)
++{
++	dma_addr_t rings_phys;
++	void *rings;
++	u32 val = 0x1, boot = 0x1, ready = 0;
++	u32 mib0 = 0;
++	int core, ret;
++
++	/* Stock EN7523 firmware's hostadpt_init waits for non-zero WLAN
++	 * DMA ring pointers before it finishes booting. Provide scratch
++	 * coherent rings so it can complete; actual WLAN offload uses the
++	 * mailbox/PPE path.
++	 */
++	rings = dmam_alloc_coherent(npu->dev, 0x8000, &rings_phys, GFP_KERNEL);
++	if (!rings)
++		return -ENOMEM;
++	regmap_write(npu->regmap, 0x30d180, lower_32_bits(rings_phys));
++	regmap_write(npu->regmap, 0x30d190, lower_32_bits(rings_phys + 0x4000));
++
++	/* Do not accept a ready marker left by a previous firmware instance. */
++	ret = regmap_write(npu->regmap, REG_CR_NPU_MIB(31), 0);
++	if (ret)
++		return ret;
++	ret = regmap_write(npu->regmap, REG_CR_NPU_MIB(0), 0);
++	if (ret)
++		return ret;
++
++	for (core = 0; core < npu->num_cores; core++) {
++		ret = regmap_write(npu->regmap, REG_CR_BOOT_BASE_V1(core), base);
++		if (ret)
++			return ret;
++		usleep_range(1000, 2000);
++
++		if (core > 0) {
++			boot = 0x2;
++			ret = regmap_read(npu->regmap, REG_CR_BOOT_CONFIG_V1, &val);
++			if (ret)
++				return ret;
++			val &= 0xff;
++			val |= (0x1 << core);
++			val |= (0x100 << core);
++		}
++
++		ret = regmap_write(npu->regmap, REG_CR_BOOT_CONFIG_V1, val);
++		if (ret)
++			return ret;
++		ret = regmap_write(npu->regmap, REG_CR_BOOT_TRIGGER_V1, boot);
++		if (ret)
++			return ret;
++
++		msleep(100);
++	}
++
++	/* Newer Airoha firmware sets MIB31=0xcccccccc when init is done.
++	 * The stock EN7523 vendor firmware instead sets MIB0=0xffffffff
++	 * after core init and then runs its per-core dispatch/hostadpt setup.
++	 * Accept either marker; after the legacy marker give core 0 time to
++	 * finish hostadpt_init and settle.
++	 */
++	for (core = 0; core < 4000; core++) {
++		regmap_read(npu->regmap, REG_CR_NPU_MIB(31), &ready);
++		if (ready == NPU_V1_BOOT_READY)
++			return 0;
++		regmap_read(npu->regmap, REG_CR_NPU_MIB(0), &mib0);
++		if (mib0 == 0xffffffff) {
++			msleep(600);
++			dev_info(npu->dev,
++				 "NPU V1 booted with stock marker (MIB0=%#010x)\n",
++				 mib0);
++			return 0;
++		}
++		usleep_range(10000, 11000);
++	}
++
++	dev_err(npu->dev,
++		"NPU initialization timed out (MIB31=%#010x MIB0=%#010x)\n",
++		ready, mib0);
++	return -ETIMEDOUT;
++}
++
+ static irqreturn_t airoha_npu_mbox_handler(int irq, void *npu_instance)
+ {
+ 	struct airoha_npu *npu = npu_instance;
+@@ -689,6 +787,8 @@
+ 		.name = NPU_EN7581_FIRMWARE_DATA,
+ 		.max_size = NPU_EN7581_FIRMWARE_DATA_MAX_SIZE,
+ 	},
++	.num_cores = NPU_NUM_CORES,
++	.have_wdt = true,
+ };
+ 
+ static const struct airoha_npu_soc_data an7583_npu_soc_data = {
+@@ -700,9 +800,26 @@
+ 		.name = NPU_AN7583_FIRMWARE_DATA,
+ 		.max_size = NPU_EN7581_FIRMWARE_DATA_MAX_SIZE,
+ 	},
++	.num_cores = NPU_NUM_CORES,
++	.have_wdt = true,
++};
++
++static const struct airoha_npu_soc_data en7523_npu_soc_data = {
++	.fw_rv32 = {
++		.name = NPU_EN7523_FIRMWARE_RV32,
++		.max_size = NPU_EN7581_FIRMWARE_RV32_MAX_SIZE,
++	},
++	.fw_data = {
++		.name = NPU_EN7523_FIRMWARE_DATA,
++		.max_size = NPU_EN7581_FIRMWARE_DATA_MAX_SIZE,
++	},
++	.npu_v1 = true,
++	.have_wdt = false,
++	.num_cores = NPU_EN7523_CORES,
+ };
+ 
+ static const struct of_device_id of_airoha_npu_match[] = {
++	{ .compatible = "airoha,en7523-npu", .data = &en7523_npu_soc_data },
+ 	{ .compatible = "airoha,en7581-npu", .data = &en7581_npu_soc_data },
+ 	{ .compatible = "airoha,an7583-npu", .data = &an7583_npu_soc_data },
+ 	{ /* sentinel */ }
+@@ -720,12 +837,19 @@
+ static int airoha_npu_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
++	const struct airoha_npu_soc_data *soc;
++	struct reset_control *rst;
+ 	struct airoha_npu *npu;
+ 	struct resource res;
++	__maybe_unused struct clk *clk;
+ 	void __iomem *base;
+-	int i, irq, err;
++	int i, irq, wlan_irq_base, err;
+ 	u32 val;
+ 
++	soc = of_device_get_match_data(dev);
++	if (!soc)
++		return -ENODEV;
++
+ 	base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(base))
+ 		return PTR_ERR(base);
+@@ -735,6 +859,9 @@
+ 		return -ENOMEM;
+ 
+ 	npu->dev = dev;
++	npu->npu_v1 = soc->npu_v1;
++	npu->have_wdt = soc->have_wdt;
++	npu->num_cores = soc->num_cores;
+ 	npu->ops.ppe_init = airoha_npu_ppe_init;
+ 	npu->ops.ppe_deinit = airoha_npu_ppe_deinit;
+ 	npu->ops.ppe_init_stats = airoha_npu_ppe_stats_setup;
+@@ -753,6 +880,21 @@
+ 	if (IS_ERR(npu->regmap))
+ 		return PTR_ERR(npu->regmap);
+ 
++	/* EN7523 needs its SCU clock running and NPU reset deasserted. */
++	clk = devm_clk_get_optional_enabled(dev, "npu");
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "failed to enable NPU clock\n");
++
++	rst = devm_reset_control_get_optional_exclusive(dev, "npu");
++	if (IS_ERR(rst))
++		return dev_err_probe(dev, PTR_ERR(rst), "failed to get NPU reset\n");
++	if (rst) {
++		reset_control_assert(rst);
++		udelay(10);
++		reset_control_deassert(rst);
++		msleep(10);
++	}
++
+ 	err = of_reserved_mem_region_to_resource(dev->of_node, 0, &res);
+ 	if (err)
+ 		return err;
+@@ -766,12 +908,15 @@
+ 	if (err)
+ 		return err;
+ 
+-	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
++	for (i = 0; i < npu->num_cores; i++) {
+ 		struct airoha_npu_core *core = &npu->cores[i];
+ 
+ 		spin_lock_init(&core->lock);
+ 		core->npu = npu;
+ 
++		if (!npu->have_wdt)
++			continue;
++
+ 		irq = platform_get_irq(pdev, i + 1);
+ 		if (irq < 0)
+ 			return irq;
+@@ -787,9 +932,10 @@
+ 			return err;
+ 	}
+ 
+-	/* wlan IRQ lines */
++	/* WLAN IRQ lines follow the mailbox (and optional per-core WDT) IRQs. */
++	wlan_irq_base = npu->have_wdt ? npu->num_cores + 1 : 1;
+ 	for (i = 0; i < ARRAY_SIZE(npu->irqs); i++) {
+-		irq = platform_get_irq(pdev, i + ARRAY_SIZE(npu->cores) + 1);
++		irq = platform_get_irq(pdev, wlan_irq_base + i);
+ 		if (irq < 0)
+ 			return irq;
+ 
+@@ -800,7 +946,7 @@
+ 	if (err)
+ 		return err;
+ 
+-	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
++	for (i = 0; i < npu->num_cores; i++) {
+ 		struct airoha_npu_core *core = &npu->cores[i];
+ 
+ 		core->buf = dmam_alloc_coherent(dev, AIROHA_NPU_MBOX_SIZE,
+@@ -820,15 +966,23 @@
+ 	regmap_write(npu->regmap, REG_CR_NPU_MIB(21), 1);
+ 	msleep(100);
+ 
+-	/* setting booting address */
+-	for (i = 0; i < NPU_NUM_CORES; i++)
+-		regmap_write(npu->regmap, REG_CR_BOOT_BASE(i), res.start);
+-	usleep_range(1000, 2000);
+-
+-	/* enable NPU cores */
+-	regmap_write(npu->regmap, REG_CR_BOOT_CONFIG, 0xff);
+-	regmap_write(npu->regmap, REG_CR_BOOT_TRIGGER, 0x1);
+-	msleep(100);
++	if (npu->npu_v1) {
++		err = airoha_npu_boot_v1(npu, res.start);
++		if (err) {
++			dev_err(dev, "failed to boot NPU: %d\n", err);
++			return err;
++		}
++	} else {
++		/* setting booting address */
++		for (i = 0; i < npu->num_cores; i++)
++			regmap_write(npu->regmap, REG_CR_BOOT_BASE(i), res.start);
++		usleep_range(1000, 2000);
++
++		/* enable NPU cores */
++		regmap_write(npu->regmap, REG_CR_BOOT_CONFIG, 0xff);
++		regmap_write(npu->regmap, REG_CR_BOOT_TRIGGER, 0x1);
++		msleep(100);
++	}
+ 
+ 	if (!airoha_npu_wlan_msg_get(npu, 0, WLAN_FUNC_GET_WAIT_NPU_VERSION,
+ 				     &val, sizeof(val), GFP_KERNEL))
+@@ -855,6 +1009,8 @@
+ MODULE_FIRMWARE(NPU_EN7581_7996_FIRMWARE_RV32);
+ MODULE_FIRMWARE(NPU_AN7583_FIRMWARE_DATA);
+ MODULE_FIRMWARE(NPU_AN7583_FIRMWARE_RV32);
++MODULE_FIRMWARE(NPU_EN7523_FIRMWARE_DATA);
++MODULE_FIRMWARE(NPU_EN7523_FIRMWARE_RV32);
+ MODULE_LICENSE("GPL v2");
+ MODULE_AUTHOR("Lorenzo Bianconi <lorenzo@kernel.org>");
+ MODULE_DESCRIPTION("Airoha Network Processor Unit driver");
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -5,6 +5,8 @@
+  */
+ 
+ #include <linux/ip.h>
++#include <linux/udp.h>
++#include <net/dsa.h>
+ #include <linux/ipv6.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+@@ -64,6 +66,10 @@
+ {
+ 	struct airoha_eth *eth = ppe->eth;
+ 
++	/* EN7523 has no PPE SRAM table: FOE table lives in DRAM only */
++	if (airoha_is_7523(eth))
++		return 0;
++
+ 	return PPE_SRAM_NUM_ENTRIES * eth->soc->num_ppe;
+ }
+ 
+@@ -228,6 +234,82 @@
+ 	}
+ }
+ 
++/* EN7523 CPU-side PPE1 table configuration (stock firmware / EX3501 values):
++ * flow types, TPID/ethertype lists, table size 16K in DRAM, aging, bind
++ * rate, hash config, MTUs and GLO_CFG=0x00038743.
++ */
++void airoha_ppe_en7523_hw_init(struct airoha_eth *eth)
++{
++	struct airoha_ppe *ppe = eth->ppe;
++
++	airoha_fe_wr(eth, REG_PPE_TB_BASE(0), ppe->foe_dma);
++	airoha_fe_wr(eth, REG_PPE_HASH_SEED(0), PPE_HASH_SEED);
++
++	airoha_fe_wr(eth, REG_PPE_PPE_FLOW_CFG(0),
++		     PPE_FLOW_CFG_IP4_TCP_FRAG_MASK |
++		     PPE_FLOW_CFG_IP4_UDP_FRAG_MASK |
++		     PPE_FLOW_CFG_IP4_NAT_MASK | PPE_FLOW_CFG_IP4_NAPT_MASK |
++		     BIT(15) | PPE_FLOW_CFG_IP4_NAT_FRAG_MASK |
++		     PPE_FLOW_CFG_IP4_HASH_GRE_KEY_MASK |
++		     PPE_FLOW_CFG_IP6_HASH_GRE_KEY_MASK |
++		     BIT(21) | BIT(25) | BIT(26));
++
++	airoha_fe_rmw(eth, REG_PPE_TB_CFG(0), GENMASK(15, 0),
++		      FIELD_PREP(PPE_DRAM_TB_NUM_ENTRY_MASK,
++				 PPE_RAM_NUM_ENTRIES_SHIFT(PPE_DRAM_NUM_ENTRIES)) |
++		      FIELD_PREP(PPE_TB_CFG_SEARCH_MISS_MASK, 3) |
++		      PPE_TB_CFG_AGE_NON_L4_MASK |
++		      PPE_TB_CFG_AGE_UNBIND_MASK |
++		      PPE_TB_CFG_AGE_TCP_MASK |
++		      PPE_TB_CFG_AGE_UDP_MASK |
++		      PPE_TB_CFG_AGE_TCP_FIN_MASK);
++
++	airoha_fe_wr(eth, REG_PPE_UNBIND_AGE(0),
++		     FIELD_PREP(PPE_UNBIND_AGE_MIN_PACKETS_MASK, 1000) |
++		     FIELD_PREP(PPE_UNBIND_AGE_DELTA_MASK, 3));
++	airoha_fe_wr(eth, REG_PPE_BND_AGE0(0),
++		     FIELD_PREP(PPE_BIND_AGE0_DELTA_NON_L4, 60) |
++		     FIELD_PREP(PPE_BIND_AGE0_DELTA_UDP, 60));
++	airoha_fe_wr(eth, REG_PPE_BND_AGE1(0),
++		     FIELD_PREP(PPE_BIND_AGE1_DELTA_TCP_FIN, 1) |
++		     FIELD_PREP(PPE_BIND_AGE1_DELTA_TCP, 60));
++	airoha_fe_wr(eth, REG_PPE_BIND_LIMIT0(0),
++		     FIELD_PREP(PPE_BIND_LIMIT0_HALF_MASK, 4000) |
++		     FIELD_PREP(PPE_BIND_LIMIT0_QUARTER_MASK, 4000));
++	airoha_fe_wr(eth, REG_PPE_BIND_LIMIT1(0),
++		     FIELD_PREP(PPE_BIND_LIMIT1_NON_L4_MASK, 1) |
++		     FIELD_PREP(PPE_BIND_LIMIT1_FULL_MASK, 8000));
++	airoha_fe_wr(eth, REG_PPE_BIND_RATE(0),
++		     FIELD_PREP(PPE_BIND_RATE_L2B_BIND_MASK, 30) |
++		     FIELD_PREP(PPE_BIND_RATE_BIND_MASK, 30));
++
++	airoha_fe_rmw(eth, REG_PPE_DFT_CPORT(0, AIROHA_GDM1_IDX),
++		      DFT_CPORT_MASK(AIROHA_GDM1_IDX),
++		      __field_prep(DFT_CPORT_MASK(AIROHA_GDM1_IDX),
++				   FE_PSE_PORT_CDM1));
++
++	airoha_fe_wr(eth, REG_PPE_PPE_FLOW_CFG(0), 0x06bbf7c0);
++	airoha_fe_wr(eth, REG_PPE_IP_PROTO_CHK(0), 0x000f000f);
++	airoha_fe_wr(eth, PPE1_BASE + 0x20c, 0x04291106);
++	airoha_fe_wr(eth, PPE1_BASE + 0x210, 0x00003a01);
++	airoha_fe_wr(eth, PPE1_BASE + 0x234, 0x01010001);
++	airoha_fe_wr(eth, REG_PPE_TB_HASH_CFG(0), 0x31003001);
++	airoha_fe_wr(eth, PPE1_BASE + 0x288, 0x001b077f);
++	airoha_fe_wr(eth, PPE1_BASE + 0x28c, 0x0100011b);
++	airoha_fe_wr(eth, PPE1_BASE + 0x2d0, 0x88a88100);	/* VLAN TPIDs */
++	airoha_fe_wr(eth, PPE1_BASE + 0x2d4, 0x08000000);	/* IPv4 */
++	airoha_fe_wr(eth, PPE1_BASE + 0x2d8, 0x000086dd);	/* IPv6 */
++	airoha_fe_wr(eth, PPE1_BASE + 0x2e0, 0x0000c021);	/* PPP IPv4 */
++	airoha_fe_wr(eth, PPE1_BASE + 0x304, 0x07d407d0);	/* MTUs ~2000 */
++	airoha_fe_wr(eth, PPE1_BASE + 0x308, 0x07dc07d8);
++	airoha_fe_wr(eth, PPE1_BASE + 0x30c, 0x07e407e0);
++	airoha_fe_wr(eth, PPE1_BASE + 0x310, 0x000007e8);
++	airoha_fe_wr(eth, PPE1_BASE + 0x318, 0x0000884c);
++	airoha_fe_rmw(eth, REG_PPE_TB_CFG(0), GENMASK(31, 16), 0xef400000);
++
++	airoha_fe_wr(eth, REG_PPE_GLO_CFG(0), 0x00038743);
++}
++
+ static void airoha_ppe_flow_mangle_eth(const struct flow_action_entry *act, void *eth)
+ {
+ 	void *dest = eth + act->mangle.offset;
+@@ -699,7 +781,7 @@
+ 	lockdep_assert_held(&ppe_lock);
+ 
+ 	if (hash < sram_num_entries) {
+-		u32 *hwe = ppe->foe + hash * sizeof(struct airoha_foe_entry);
++		u32 *hwe = ppe->foe + hash * airoha_ppe_entry_size(ppe);
+ 		bool ppe2 = hash >= PPE_SRAM_NUM_ENTRIES;
+ 		struct airoha_eth *eth = ppe->eth;
+ 		u32 val;
+@@ -714,13 +796,13 @@
+ 					     REG_PPE_RAM_CTRL(ppe2)))
+ 			return NULL;
+ 
+-		for (i = 0; i < sizeof(struct airoha_foe_entry) / sizeof(*hwe);
++		for (i = 0; i < airoha_ppe_entry_size(ppe) / sizeof(*hwe);
+ 		     i++)
+ 			hwe[i] = airoha_fe_rr(eth,
+ 					      REG_PPE_RAM_ENTRY(ppe2, i));
+ 	}
+ 
+-	return ppe->foe + hash * sizeof(struct airoha_foe_entry);
++	return ppe->foe + hash * airoha_ppe_entry_size(ppe);
+ }
+ 
+ struct airoha_foe_entry *airoha_ppe_foe_get_entry(struct airoha_ppe *ppe,
+@@ -754,12 +836,13 @@
+ 
+ static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 hash)
+ {
+-	struct airoha_foe_entry *hwe = ppe->foe + hash * sizeof(*hwe);
+-	bool ppe2 = hash >= PPE_SRAM_NUM_ENTRIES;
++	u32 entry_size = airoha_ppe_entry_size(ppe);
++	struct airoha_foe_entry *hwe = ppe->foe + hash * entry_size;
++	bool ppe2 = !airoha_is_7523(ppe->eth) && hash >= PPE_SRAM_NUM_ENTRIES;
+ 	u32 *ptr = (u32 *)hwe, val;
+ 	int i;
+ 
+-	for (i = 0; i < sizeof(*hwe) / sizeof(*ptr); i++)
++	for (i = 0; i < entry_size / sizeof(*ptr); i++)
+ 		airoha_fe_wr(ppe->eth, REG_PPE_RAM_ENTRY(ppe2, i), ptr[i]);
+ 
+ 	wmb();
+@@ -778,13 +861,14 @@
+ 				       u32 hash, bool rx_wlan)
+ {
+ 	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
+-	struct airoha_foe_entry *hwe = ppe->foe + hash * sizeof(*hwe);
++	u32 entry_size = airoha_ppe_entry_size(ppe);
++	struct airoha_foe_entry *hwe = ppe->foe + hash * entry_size;
+ 	u32 ts = airoha_ppe_get_timestamp(ppe);
+ 	struct airoha_eth *eth = ppe->eth;
+ 	struct airoha_npu *npu;
+ 	int err = 0;
+ 
+-	memcpy(&hwe->d, &e->d, sizeof(*hwe) - sizeof(hwe->ib1));
++	memcpy(&hwe->d, &e->d, entry_size - sizeof(hwe->ib1));
+ 	wmb();
+ 
+ 	e->ib1 &= ~AIROHA_FOE_IB1_BIND_TIMESTAMP;
+@@ -795,14 +879,18 @@
+ 
+ 	npu = rcu_dereference(eth->npu);
+ 	if (!npu) {
+-		err = -ENODEV;
+-		goto unlock;
+-	}
+-
+-	if (!rx_wlan)
++		/* EN7523 has no airoha_npu object: PPE is initialised by CPU
++		 * and the NPU object is only needed for flow statistics.
++		 */
++		if (!airoha_is_7523(eth)) {
++			err = -ENODEV;
++			goto unlock;
++		}
++	} else if (!rx_wlan) {
+ 		airoha_ppe_foe_flow_stats_update(ppe, npu, hwe, hash);
++	}
+ 
+-	if (hash < sram_num_entries)
++	if (hash < sram_num_entries || airoha_is_7523(eth))
+ 		err = airoha_ppe_foe_commit_sram_entry(ppe, hash);
+ unlock:
+ 	rcu_read_unlock();
+@@ -905,6 +993,114 @@
+ 	return 0;
+ }
+ 
++/* EN7523: the PPE never writes unbind tuple entries back to DRAM, so parse
++ * the IPv4 5-tuple from the received frame and match it against the driver
++ * flow table, then commit the matched bound entry.
++ */
++static bool airoha_ppe_en7523_skb_tuple(struct sk_buff *skb,
++					struct airoha_foe_ipv4_tuple *t,
++					u8 *l4proto)
++{
++	const struct udphdr *uh;
++	const struct iphdr *iph;
++	const u8 *p = skb->data;
++	int room = skb_headlen(skb);
++	__be16 proto;
++
++	proto = eth_hdr(skb)->h_proto;
++	if (proto == htons(ETH_P_8021Q)) {
++		if (room < 4)
++			return false;
++		proto = get_unaligned((const __be16 *)(p + 2));
++		p += 4;
++		room -= 4;
++	}
++	if (proto != htons(ETH_P_IP) || room < (int)sizeof(*iph))
++		return false;
++
++	iph = (const struct iphdr *)p;
++	if (iph->version != 4 || iph->ihl < 5 || room < iph->ihl * 4 + 4)
++		return false;
++
++	*l4proto = iph->protocol;
++	t->src_ip = ntohl(iph->saddr);
++	t->dest_ip = ntohl(iph->daddr);
++	if (iph->protocol == IPPROTO_TCP || iph->protocol == IPPROTO_UDP) {
++		uh = (const struct udphdr *)(p + iph->ihl * 4);
++		t->src_port = ntohs(uh->source);
++		t->dest_port = ntohs(uh->dest);
++	} else {
++		t->ports = 0xa5a5a500 | iph->protocol;
++	}
++
++	return true;
++}
++
++static bool airoha_ppe_en7523_flow_match(struct airoha_flow_table_entry *e,
++					 const struct airoha_foe_ipv4_tuple *t,
++					 u8 l4proto)
++{
++	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, e->data.ib1);
++	const struct airoha_foe_ipv4_tuple *o = &e->data.ipv4.orig_tuple;
++	bool udp = !!(e->data.ib1 & AIROHA_FOE_IB1_BIND_UDP);
++
++	if (e->type != FLOW_TYPE_L4)
++		return false;
++	if (type != PPE_PKT_TYPE_IPV4_HNAPT && type != PPE_PKT_TYPE_IPV4_ROUTE)
++		return false;
++	if (o->src_ip != t->src_ip || o->dest_ip != t->dest_ip)
++		return false;
++	if (type == PPE_PKT_TYPE_IPV4_HNAPT) {
++		if (l4proto != (udp ? IPPROTO_UDP : IPPROTO_TCP))
++			return false;
++		return o->src_port == t->src_port &&
++		       o->dest_port == t->dest_port;
++	}
++
++	return o->ports == t->ports;
++}
++
++static bool airoha_ppe_en7523_insert_entry(struct airoha_ppe *ppe,
++					   struct sk_buff *skb, u32 hash,
++					   bool rx_wlan)
++{
++	static const int types[] = { PPE_PKT_TYPE_IPV4_HNAPT,
++				     PPE_PKT_TYPE_IPV4_ROUTE };
++	struct airoha_foe_ipv4_tuple t = {};
++	struct airoha_flow_table_entry *e;
++	struct airoha_foe_entry tmp = {};
++	bool commit_done = false;
++	struct hlist_node *n;
++	u8 l4proto;
++	int i;
++
++	lockdep_assert_held(&ppe_lock);
++
++	if (!airoha_ppe_en7523_skb_tuple(skb, &t, &l4proto))
++		return false;
++
++	for (i = 0; i < ARRAY_SIZE(types) && !commit_done; i++) {
++		u32 index;
++
++		tmp.ib1 = FIELD_PREP(AIROHA_FOE_IB1_BIND_PACKET_TYPE, types[i]);
++		tmp.ipv4.orig_tuple = t;
++		if (types[i] == PPE_PKT_TYPE_IPV4_ROUTE)
++			tmp.ipv4.orig_tuple.ports = 0xa5a5a500 | l4proto;
++		index = airoha_ppe_foe_get_entry_hash(ppe, &tmp);
++
++		hlist_for_each_entry_safe(e, n, &ppe->foe_flow[index], list) {
++			if (!airoha_ppe_en7523_flow_match(e, &t, l4proto))
++				continue;
++
++			airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan);
++			commit_done = true;
++			e->hash = hash;
++		}
++	}
++
++	return commit_done;
++}
++
+ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 					struct sk_buff *skb,
+ 					u32 hash, bool rx_wlan)
+@@ -926,6 +1122,12 @@
+ 	if (state == AIROHA_FOE_STATE_BIND)
+ 		goto unlock;
+ 
++	if (airoha_is_7523(ppe->eth)) {
++		/* hwe is never written by the EN7523 PPE, match the skb */
++		airoha_ppe_en7523_insert_entry(ppe, skb, hash, rx_wlan);
++		goto unlock;
++	}
++
+ 	index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
+ 	hlist_for_each_entry_safe(e, n, &ppe->foe_flow[index], list) {
+ 		if (e->type == FLOW_TYPE_L2_SUBFLOW) {
+@@ -988,13 +1190,14 @@
+ 
+ 	hash = airoha_ppe_foe_get_entry_hash(ppe, &e->data);
+ 	e->type = FLOW_TYPE_L4;
+-	e->hash = 0xffff;
++	e->hash = hash;
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 	hlist_add_head(&e->list, &ppe->foe_flow[hash]);
+ 	spin_unlock_bh(&ppe_lock);
+ 
+-	return 0;
++	/* Commit directly: EN7523 does not reliably kick CPU with UNBIND_RATE_REACHED. */
++	return airoha_ppe_foe_commit_entry(ppe, &e->data, hash, false);
+ }
+ 
+ static int airoha_ppe_get_entry_idle_time(struct airoha_ppe *ppe, u32 ib1)
+@@ -1503,7 +1706,7 @@
+ 
+ 	mutex_lock(&flow_offload_mutex);
+ 
+-	if (!eth->npu)
++	if (!eth->npu && !airoha_is_7523(eth))
+ 		err = airoha_ppe_offload_setup(eth);
+ 	if (!err)
+ 		err = airoha_ppe_flow_offload_cmd(eth, type_data);
+@@ -1624,11 +1827,12 @@
+ 	eth->ppe = ppe;
+ 
+ 	ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
+-	foe_size = ppe_num_entries * sizeof(struct airoha_foe_entry);
++	foe_size = ppe_num_entries * airoha_ppe_entry_size(ppe);
+ 	ppe->foe = dmam_alloc_coherent(eth->dev, foe_size, &ppe->foe_dma,
+ 				       GFP_KERNEL);
+ 	if (!ppe->foe)
+ 		return -ENOMEM;
++	memset(ppe->foe, 0, foe_size);
+ 
+ 	ppe->foe_flow = devm_kzalloc(eth->dev,
+ 				     ppe_num_entries * sizeof(*ppe->foe_flow),
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -4,6 +4,7 @@
+  * Copyright (C) 2017 Sean Wang <sean.wang@mediatek.com>
+  */
+ #include <linux/etherdevice.h>
++#include <linux/bitfield.h>
+ #include <linux/if_bridge.h>
+ #include <linux/iopoll.h>
+ #include <linux/mdio.h>
+@@ -1335,6 +1336,23 @@
+ 			   TO_CPU_FW_CPU_ONLY);
+ }
+ 
++/* EN7523: the Airoha frame engine recognises the switch special tag only
++ * in its 802.1Q format (TPID from STAG_VPID plus PVC bit 15, as the stock
++ * firmware programs it). In that mode GDM1 strips the tag before the PPE
++ * (hardware NAT can parse L3) and reports the source port in the RX
++ * descriptor.
++ */
++static void mt753x_en7523_cpu_sptag(struct mt7530_priv *priv, int port)
++{
++	if (priv->id != ID_EN7523)
++		return;
++
++	mt7530_rmw(priv, MT7530_PVC_P(port),
++		   EN7523_STAG_VPID_MASK | EN7523_PVC_STAG_8021Q_FMT,
++		   FIELD_PREP(EN7523_STAG_VPID_MASK, ETH_P_8021Q) |
++		   EN7523_PVC_STAG_8021Q_FMT);
++}
++
+ static void
+ mt753x_cpu_port_enable(struct dsa_switch *ds, int port)
+ {
+@@ -1344,6 +1362,8 @@
+ 	mt7530_write(priv, MT7530_PVC_P(port),
+ 		     PORT_SPEC_TAG);
+ 
++	mt753x_en7523_cpu_sptag(priv, port);
++
+ 	/* Enable flooding on the CPU port */
+ 	mt7530_set(priv, MT753X_MFC, BC_FFP(BIT(port)) | UNM_FFP(BIT(port)) |
+ 		   UNU_FFP(BIT(port)));
+@@ -2688,8 +2708,11 @@
+ 	/* Allow mirroring frames received on the local port (monitor port). */
+ 	mt7530_set(priv, MT753X_AGC, LOCAL_EN);
+ 
+-	/* Enable Special Tag for rx frames */
+-	if (priv->id == ID_EN7581 || priv->id == ID_AN7583 || priv->id == ID_EN7523)
++	/* Enable Special Tag for rx frames. EN7523 has no CPORT_SPTAG_CFG
++	 * register (reads back 0xdeadbeef): its frame engine expects the
++	 * 802.1Q-format special tag set up in mt753x_en7523_cpu_sptag().
++	 */
++	if (priv->id == ID_EN7581 || priv->id == ID_AN7583)
+ 		mt7530_write(priv, MT753X_CPORT_SPTAG_CFG,
+ 			     CPORT_SW2FE_STAG_EN | CPORT_FE2SW_STAG_EN);
+ 
+--- a/drivers/net/dsa/mt7530.h
++++ b/drivers/net/dsa/mt7530.h
+@@ -339,6 +339,9 @@
+ };
+ 
+ #define  STAG_VPID			(((x) & 0xffff) << 16)
++/* EN7523 (Airoha FE): special tag in 802.1Q format */
++#define  EN7523_STAG_VPID_MASK		GENMASK(31, 16)
++#define  EN7523_PVC_STAG_8021Q_FMT	BIT(15)
+ 
+ /* Register for port port-and-protocol based vlan 1 control */
+ #define MT7530_PPBV1_P(x)		(0x2014 + ((x) * 0x100))

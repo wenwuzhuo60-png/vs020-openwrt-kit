@@ -1,16 +1,108 @@
 #!/bin/sh
-# Preinit: ensure /dev tmpfs + ubi_ctrl misc node, attach UBI on rootfs_data
-# (mtd5), and create ubi char nodes so mount_root can mount the ubifs overlay.
+# Preinit: attach UBI on rootfs_data (mtd5) and extra (mtd11),
+# create ubi char nodes and the overlay_extra volume so mount_root can use
+# block extroot from mtd11, with mtd5 kept untouched as fallback.
+# If mtd11 is blank on first boot, format it once and create overlay_extra
+# so open-source v3 users get the large persistent overlay automatically.
+
+ubi_dev_by_mtd() {
+	local want="$1" d n
+	for d in /sys/class/ubi/ubi*; do
+		[ -d "$d" ] || continue
+		case "${d##*/}" in
+			*_*) continue ;;
+		esac
+		n=$(cat "$d/mtd_num" 2>/dev/null) || continue
+		if [ "$n" = "$want" ]; then
+			echo "${d##*/}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+ubi_mknod() {
+	[ -e "$2" ] && return 0
+	[ -r "$1/dev" ] || return 0
+	local dev maj min
+	dev=$(cat "$1/dev" 2>/dev/null) || return 0
+	maj="${dev%%:*}"
+	min="${dev##*:}"
+	[ -n "$maj" ] && [ -n "$min" ] && mknod "$2" c "$maj" "$min" 2>/dev/null || true
+}
+
+mtd_mknod() {
+	[ -e "$2" ] && return 0
+	[ -r "$1/dev" ] || return 0
+	local dev maj min
+	dev=$(cat "$1/dev" 2>/dev/null) || return 0
+	maj="${dev%%:*}"
+	min="${dev##*:}"
+	[ -n "$maj" ] && [ -n "$min" ] && mknod "$2" c "$maj" "$min" 2>/dev/null || true
+}
+
 do_ubi_attach() {
 	[ -d /sys/class/mtd/mtd5 ] || return 0
 	# /dev is read-only squashfs here -> mount a tmpfs (no mountpoint applet)
 	grep -q " /dev " /proc/mounts || mount -t tmpfs -o mode=0755,size=512k tmpfs /dev 2>/dev/null || true
 	# ubiattach talks to the UBI control misc device (10:256)
 	[ -e /dev/ubi_ctrl ] || mknod /dev/ubi_ctrl c 10 256 2>/dev/null || true
-	[ -d /sys/class/ubi/ubi0 ] || ubiattach -m 5 >/dev/null 2>&1 || true
-	# char nodes for ubi0 and its first volume
-	[ -e /dev/ubi0 ]   || mknod /dev/ubi0   c 251 0 2>/dev/null || true
-	[ -e /dev/ubi0_0 ] || mknod /dev/ubi0_0 c 251 1 2>/dev/null || true
+
+	# rootfs_data (mtd5): existing overlay, keep as primary path
+	[ -d /sys/class/ubi/ubi0 ] || /usr/sbin/ubiattach -m 5 >/dev/null 2>&1 || true
+	ubi_mknod /sys/class/ubi/ubi0 /dev/ubi0
+	ubi_mknod /sys/class/ubi/ubi0_0 /dev/ubi0_0
+
+	# extra (mtd11): attach if formatted; auto-format only if blank; create overlay_extra if missing
+	if [ -d /sys/class/mtd/mtd11 ]; then
+		mtd_mknod /sys/class/mtd/mtd11 /dev/mtd11
+		u=$(ubi_dev_by_mtd 11)
+		if [ -z "$u" ]; then
+			/usr/sbin/ubiattach -m 11 >/dev/null 2>&1 || true
+			sleep 1
+			u=$(ubi_dev_by_mtd 11)
+		fi
+		if [ -z "$u" ] && [ -e /dev/mtd11 ]; then
+			# Only auto-format a completely blank mtd11 (all 0xFF/0x00).
+			blank=$(/bin/dd if=/dev/mtd11 bs=65536 2>/dev/null | /usr/bin/tr -d '\000\377' | /usr/bin/wc -c | /usr/bin/tr -d ' ')
+			if [ "$blank" = "0" ]; then
+				/usr/sbin/ubiformat /dev/mtd11 -y >/dev/null 2>&1 || true
+				sync 2>/dev/null || true
+				sleep 1
+				/usr/sbin/ubiattach -m 11 >/dev/null 2>&1 || true
+				sleep 1
+				u=$(ubi_dev_by_mtd 11)
+			fi
+		fi
+		if [ -n "$u" ]; then
+			ubi_mknod "/sys/class/ubi/$u" "/dev/$u"
+			vol=""
+			for d in /sys/class/ubi/${u}_*; do
+				[ -d "$d" ] || continue
+				if [ "$(cat "$d/name" 2>/dev/null)" = "overlay_extra" ]; then
+					vol="${d##*/}"
+					break
+				fi
+			done
+			if [ -z "$vol" ]; then
+				/usr/sbin/ubimkvol "/dev/$u" -n 0 -N overlay_extra -m >/dev/null 2>&1 || true
+				sync 2>/dev/null || true
+				sleep 1
+				for d in /sys/class/ubi/${u}_*; do
+					[ -d "$d" ] || continue
+					if [ "$(cat "$d/name" 2>/dev/null)" = "overlay_extra" ]; then
+						vol="${d##*/}"
+						break
+					fi
+				done
+			fi
+			if [ -n "$vol" ]; then
+				ubi_mknod "/sys/class/ubi/$vol" "/dev/$vol"
+				# fstab normally expects /dev/ubi1_0; create alias even if mtd11 got ubi0
+				ubi_mknod "/sys/class/ubi/$vol" /dev/ubi1_0
+			fi
+		fi
+	fi
 	sleep 1
 }
 boot_hook_add preinit_main do_ubi_attach

@@ -1,0 +1,133 @@
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -724,11 +724,6 @@
+ #define airoha_qdma_get(qdma, offset, mask)			\
+ 	FIELD_GET((mask), airoha_qdma_rr((qdma), (offset)))
+ 
+-static inline u16 airoha_qdma_get_txq(struct airoha_qdma *qdma, u16 qid)
+-{
+-	return qid % ARRAY_SIZE(qdma->q_tx);
+-}
+-
+ static inline bool airoha_is_lan_gdm_dev(struct airoha_gdm_dev *dev)
+ {
+ 	return !test_bit(AIROHA_DEV_F_WAN, &dev->flags);
+@@ -749,6 +744,39 @@
+ 	return eth->soc->version == 0x7523;
+ }
+ 
++/* EN7523: OpenNPU KITE firmware takes ownership of QDMA0 TX ring 6 and
++ * TX IRQ queue 1 (the Mt7915 NPU RX transport uses them as its completion
++ * transport). Keep the hardware programmed, but never route Linux traffic
++ * or Linux NAPI/IRQ handling through those two resources.
++ */
++static inline bool airoha_qdma_npu_reserved(struct airoha_qdma *qdma)
++{
++	return airoha_is_7523(qdma->eth) && qdma == &qdma->eth->qdma[0];
++}
++
++static inline bool airoha_qdma_tx_ring_reserved(struct airoha_qdma *qdma,
++						int qid)
++{
++	return airoha_qdma_npu_reserved(qdma) && qid == 6;
++}
++
++static inline bool airoha_qdma_tx_irq_reserved(struct airoha_qdma *qdma,
++					       int id)
++{
++	return airoha_qdma_npu_reserved(qdma) && id == 1;
++}
++
++static inline u16 airoha_qdma_get_txq(struct airoha_qdma *qdma, u16 qid)
++{
++	qid %= ARRAY_SIZE(qdma->q_tx);
++
++	/* Ring 6 is reserved for the NPU; share ring 7 instead. */
++	if (airoha_qdma_tx_ring_reserved(qdma, qid))
++		qid = 7;
++
++	return qid;
++}
++
+ /* EN7523 FOE entries are 64 bytes: same layout as first 64 bytes of
+  * struct airoha_foe_entry; only the table stride differs.
+  */
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1282,6 +1282,8 @@
+ 	irq_q = container_of(napi, struct airoha_tx_irq_queue, napi);
+ 	qdma = irq_q->qdma;
+ 	id = irq_q - &qdma->q_tx_irq[0];
++	if (airoha_qdma_tx_irq_reserved(qdma, id))
++		return 0;
+ 	eth = qdma->eth;
+ 
+ 	status = airoha_qdma_rr(qdma, REG_IRQ_STATUS(id));
+@@ -1446,8 +1448,9 @@
+ 	irq_q->size = size;
+ 	irq_q->qdma = qdma;
+ 
+-	netif_napi_add_tx(eth->napi_dev, &irq_q->napi,
+-			  airoha_qdma_tx_napi_poll);
++	if (!airoha_qdma_tx_irq_reserved(qdma, id))
++		netif_napi_add_tx(eth->napi_dev, &irq_q->napi,
++				  airoha_qdma_tx_napi_poll);
+ 
+ 	airoha_qdma_wr(qdma, REG_TX_IRQ_BASE(id), dma_addr);
+ 	airoha_qdma_rmw(qdma, REG_TX_IRQ_CFG(id), TX_IRQ_DEPTH_MASK,
+@@ -1709,7 +1712,9 @@
+ 	}
+ 	/* setup tx irqs */
+ 	airoha_qdma_irq_enable(&qdma->irq_banks[0], QDMA_INT_REG_IDX0,
+-			       TX_COHERENT_LOW_INT_MASK | INT_TX_MASK);
++			       TX_COHERENT_LOW_INT_MASK |
++			       (airoha_qdma_npu_reserved(qdma) ?
++				TX_DONE_INT_MASK(0) : INT_TX_MASK));
+ 	airoha_qdma_irq_enable(&qdma->irq_banks[0], QDMA_INT_REG_IDX4,
+ 			       TX_COHERENT_HIGH_INT_MASK);
+ 
+@@ -1793,6 +1798,8 @@
+ 
+ 	if (intr[0] & INT_TX_MASK) {
+ 		for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++) {
++			if (airoha_qdma_tx_irq_reserved(qdma, i))
++				continue;
+ 			if (!(intr[0] & TX_DONE_INT_MASK(i)))
+ 				continue;
+ 
+@@ -1929,7 +1936,8 @@
+ 		if (!qdma->q_tx_irq[i].size)
+ 			continue;
+ 
+-		netif_napi_del(&qdma->q_tx_irq[i].napi);
++		if (!airoha_qdma_tx_irq_reserved(qdma, i))
++			netif_napi_del(&qdma->q_tx_irq[i].napi);
+ 	}
+ 
+ }
+@@ -1998,8 +2006,11 @@
+ {
+ 	int i;
+ 
+-	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++)
++	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++) {
++		if (airoha_qdma_tx_irq_reserved(qdma, i))
++			continue;
+ 		napi_enable(&qdma->q_tx_irq[i].napi);
++	}
+ 
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+ 		if (!qdma->q_rx[i].ndesc)
+@@ -2013,8 +2024,11 @@
+ {
+ 	int i;
+ 
+-	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++)
++	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++) {
++		if (airoha_qdma_tx_irq_reserved(qdma, i))
++			continue;
+ 		napi_disable(&qdma->q_tx_irq[i].napi);
++	}
+ 
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+ 		if (!qdma->q_rx[i].ndesc)

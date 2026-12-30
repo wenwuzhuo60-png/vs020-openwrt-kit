@@ -28,7 +28,7 @@ import time
 BASE = os.path.dirname(os.path.abspath(__file__))
 IMAGE = "flash25.bin"
 IMG_PATH = os.path.join(BASE, IMAGE)
-IMG_MD5 = "1d04a19dc5dd265bbc95550afebede4e"
+IMG_MD5 = "f7324fe0c4ec8f356c34c357724750cb"
 LOG = os.path.join(BASE, "_flash25.log")
 BOOTLOG = os.path.join(BASE, "_bootfl25.log")
 TFTP_PY = os.path.join(BASE, "tftp_server.py")

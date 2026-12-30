@@ -1,0 +1,16 @@
+From: VS020 local <local@localhost>
+Subject: [PATCH] net: airoha: npu: add EN7523 SoC fields used by the NPU driver
+
+---
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -167,6 +167,9 @@
+ #if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
+ 	struct device *dev;
+ 	struct regmap *regmap;
++	bool npu_v1;
++	bool have_wdt;
++	int num_cores;
+ 
+ 	struct airoha_npu_core {
+ 		struct airoha_npu *npu;

@@ -1,0 +1,24 @@
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -4465,9 +4465,21 @@
+ 	},
+ };
+ 
++static const struct airoha_eth_soc_data en7523_soc_data = {
++	.version = 0x7523,
++	.num_xsi_rsts = 0,
++	.num_ppe = 1,
++	.ops = {
++		.get_sport = airoha_en7581_get_sport,
++		.get_vip_port = airoha_en7581_get_vip_port,
++		.get_dev_from_sport = airoha_en7581_get_dev_from_sport,
++	},
++};
++
+ static const struct of_device_id of_airoha_match[] = {
+ 	{ .compatible = "airoha,en7581-eth", .data = &en7581_soc_data },
+ 	{ .compatible = "airoha,an7583-eth", .data = &an7583_soc_data },
++	{ .compatible = "airoha,en7523-eth", .data = &en7523_soc_data },
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, of_airoha_match);

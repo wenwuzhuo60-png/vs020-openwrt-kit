@@ -1,0 +1,54 @@
+From: VS020 local <local@localhost>
+Subject: [PATCH] net: airoha: npu: EN7523 KITE WLAN only needs pkt pool
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -661,27 +661,34 @@
+ 	if (err)
+ 		return err;
+ 
+-	cmd = WLAN_FUNC_SET_WAIT_TX_BUF_CHECK_ADDR;
+-	err = airoha_npu_wlan_set_reserved_memory(npu, 0, "tx-bufid", cmd);
+-	if (err)
+-		return err;
++	/* EN7523 KITE firmware only uses the host packet pool. The
++	 * tx-bufid/tx-pkt/ba regions are for the newer AN758x backends.
++	 */
++	if (!npu->npu_v1) {
++		cmd = WLAN_FUNC_SET_WAIT_TX_BUF_CHECK_ADDR;
++		err = airoha_npu_wlan_set_reserved_memory(npu, 0, "tx-bufid", cmd);
++		if (err)
++			return err;
++	}
+ 
+ 	cmd = WLAN_FUNC_SET_WAIT_PKT_BUF_ADDR;
+ 	err = airoha_npu_wlan_set_reserved_memory(npu, 0, "pkt", cmd);
+ 	if (err)
+ 		return err;
+ 
+-	cmd = WLAN_FUNC_SET_WAIT_TX_PKT_BUF_ADDR;
+-	err = airoha_npu_wlan_set_reserved_memory(npu, 0, "tx-pkt", cmd);
+-	if (err)
+-		return err;
+-
+-	if (of_property_match_string(npu->dev->of_node, "memory-region-names",
+-				     "ba") >= 0) {
+-		cmd = WLAN_FUNC_SET_WAIT_DRAM_BA_NODE_ADDR;
+-		err = airoha_npu_wlan_set_reserved_memory(npu, 0, "ba", cmd);
++	if (!npu->npu_v1) {
++		cmd = WLAN_FUNC_SET_WAIT_TX_PKT_BUF_ADDR;
++		err = airoha_npu_wlan_set_reserved_memory(npu, 0, "tx-pkt", cmd);
+ 		if (err)
+ 			return err;
++
++		if (of_property_match_string(npu->dev->of_node,
++					     "memory-region-names", "ba") >= 0) {
++			cmd = WLAN_FUNC_SET_WAIT_DRAM_BA_NODE_ADDR;
++			err = airoha_npu_wlan_set_reserved_memory(npu, 0, "ba", cmd);
++			if (err)
++				return err;
++		}
+ 	}
+ 
+ 	cmd = WLAN_FUNC_SET_WAIT_IS_FORCE_TO_CPU;

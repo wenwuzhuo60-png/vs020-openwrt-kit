@@ -1,0 +1,393 @@
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -949,19 +949,55 @@
+ 	 * still queued from before the bind (e.g. reason 0x0f) carry the
+ 	 * original VLAN/PPPoE headers and must take the normal path.
+ 	 */
+-	reason = FIELD_GET(AIROHA_RXD4_EN7523_PPE_CPU_REASON, msg1);
+-	if (reason != AIROHA_EN7523_REASON_HIT_BIND_CPU)
++	reason = (u32)FIELD_GET(AIROHA_RXD4_EN7523_PPE_CPU_REASON, msg1);
++	if (en7523_wifi_fastpath == 4 && len > 200) {
++		static atomic_t dbg_large_rx = ATOMIC_INIT(0);
++		if (atomic_inc_return(&dbg_large_rx) <= 64)
++			pr_info("en7523 rx large: sport 0x%x reason 0x%x hash 0x%x len %u dst %pM src %pM\n",
++				(u32)FIELD_GET(GENMASK(24, 20), msg1), reason,
++				(u32)FIELD_GET(AIROHA_RXD4_EN7523_FOE_ENTRY, msg1), len,
++				e->buf, e->buf + 6);
++	}
++	if (reason != AIROHA_EN7523_REASON_HIT_BIND_CPU) {
++		static atomic_t dbg_bad_reason = ATOMIC_INIT(0);
++		if (en7523_wifi_fastpath == 4 && len > 200 &&
++		    atomic_inc_return(&dbg_bad_reason) <= 16)
++			pr_info("en7523 fp skip reason: sport 0x%x reason 0x%x hash 0x%x len %u msg1 0x%08x\n",
++				(u32)FIELD_GET(GENMASK(24, 20), msg1), reason,
++				(u32)FIELD_GET(AIROHA_RXD4_EN7523_FOE_ENTRY, msg1), len, msg1);
+ 		return false;
++	}
+ 
+-	hash = FIELD_GET(AIROHA_RXD4_EN7523_FOE_ENTRY, msg1);
++	hash = (u32)FIELD_GET(AIROHA_RXD4_EN7523_FOE_ENTRY, msg1);
+ 	if (hash == AIROHA_RXD4_EN7523_FOE_ENTRY)
+ 		return false;
+ 
+ 	fwd = airoha_ppe_en7523_fwd_dev(eth->ppe, hash);
+-	if (!fwd || !netif_running(fwd) || len < ETH_HLEN)
++	if (!fwd || !netif_running(fwd) || len < ETH_HLEN) {
++		static atomic_t dbg_no_fwd = ATOMIC_INIT(0);
++		if (en7523_wifi_fastpath == 4 && len > 200 &&
++		    atomic_inc_return(&dbg_no_fwd) <= 32) {
++			struct airoha_flow_table_entry *owner =
++				airoha_ppe_en7523_fwd_owner(eth->ppe, hash);
++			pr_info("en7523 fp skip fwd: sport 0x%x reason 0x%x hash 0x%x fwd %s owner %s otype %d oehash 0x%x odev %s len %u msg1 0x%08x\n",
++				(u32)FIELD_GET(GENMASK(24, 20), msg1), reason, hash,
++				fwd ? fwd->name : "NULL", owner ? "yes" : "no",
++				owner ? (int)owner->type : -1,
++				owner ? owner->hash : 0,
++				owner && owner->fwd_dev ? "yes" : "no",
++				len, msg1);
++		}
+ 		return false;
++	}
++
++	if (en7523_wifi_fastpath == 4 && len > 200) {
++		static atomic_t dbg_large = ATOMIC_INIT(0);
++		if (atomic_inc_return(&dbg_large) <= 32)
++			pr_info("en7523 fp large: sport 0x%x reason 0x%x hash 0x%x len %u msg1 0x%08x\n",
++				(u32)FIELD_GET(GENMASK(24, 20), msg1), reason, hash, len, msg1);
++	}
+ 
+-	if (en7523_wifi_fastpath == 2 && atomic_inc_return(&logged) <= 4) {
++	if (en7523_wifi_fastpath == 4 && atomic_inc_return(&logged) <= 8) {
+ 		pr_info("en7523 fastpath: hash 0x%x reason 0x%x msg0 0x%08x msg1 0x%08x len %u\n",
+ 			hash, reason, le32_to_cpu(READ_ONCE(desc->msg0)),
+ 			msg1, len);
+@@ -1020,6 +1056,22 @@
+ 		if (!len || data_len < len)
+ 			goto free_frag;
+ 
++		if (en7523_wifi_fastpath == 4 && airoha_is_7523(eth) && len > 200 &&
++		    (q->skb || FIELD_GET(QDMA_DESC_MORE_MASK, desc_ctrl))) {
++			u32 m1 = le32_to_cpu(READ_ONCE(desc->msg1));
++			u8 *h = q->skb ? q->skb->data : e->buf;
++			static atomic_t dbg_multi = ATOMIC_INIT(0);
++			if (atomic_inc_return(&dbg_multi) <= 64) {
++				pr_info("en7523 rx large multi: qskb %d more %u sport 0x%x reason 0x%x hash 0x%x len %u dst %pM src %pM\n",
++					q->skb != NULL,
++					(u32)FIELD_GET(QDMA_DESC_MORE_MASK, desc_ctrl),
++					(u32)FIELD_GET(GENMASK(24, 20), m1),
++					(u32)FIELD_GET(AIROHA_RXD4_EN7523_PPE_CPU_REASON, m1),
++					(u32)FIELD_GET(AIROHA_RXD4_EN7523_FOE_ENTRY, m1),
++					len, h, h + 6);
++			}
++		}
++
+ 		if (en7523_wifi_fastpath && airoha_is_7523(eth) && !q->skb &&
+ 		    !FIELD_GET(QDMA_DESC_MORE_MASK, desc_ctrl) &&
+ 		    airoha_en7523_rx_fastpath(q, desc, e, len)) {
+@@ -1028,8 +1080,18 @@
+ 		}
+ 
+ 		dev = airoha_qdma_get_gdm_dev(eth, desc);
+-		if (IS_ERR(dev))
++		if (IS_ERR(dev)) {
++			static atomic_t dbg_bad_dev = ATOMIC_INIT(0);
++			if (en7523_wifi_fastpath == 4 && len > 200 && atomic_inc_return(&dbg_bad_dev) <= 32) {
++				msg1 = le32_to_cpu(READ_ONCE(desc->msg1));
++				pr_info("en7523 rx drop: sport 0x%x reason 0x%x hash 0x%x len %u dst %pM src %pM\n",
++					(u32)FIELD_GET(GENMASK(24, 20), msg1),
++					(u32)FIELD_GET(AIROHA_RXD4_EN7523_PPE_CPU_REASON, msg1),
++					(u32)FIELD_GET(AIROHA_RXD4_EN7523_FOE_ENTRY, msg1), len,
++					e->buf, e->buf + 6);
++			}
+ 			goto free_frag;
++		}
+ 
+ 		msg1 = le32_to_cpu(READ_ONCE(desc->msg1));
+ 		netdev = netdev_from_priv(dev);
+@@ -1104,11 +1166,11 @@
+ 		}
+ 
+ 		if (airoha_is_7523(eth)) {
+-			hash = FIELD_GET(AIROHA_RXD4_EN7523_FOE_ENTRY, msg1);
++			hash = (u32)FIELD_GET(AIROHA_RXD4_EN7523_FOE_ENTRY, msg1);
+ 			if (hash != AIROHA_RXD4_EN7523_FOE_ENTRY)
+ 				skb_set_hash(q->skb, jhash_1word(hash, 0),
+ 					     PKT_HASH_TYPE_L4);
+-			reason = FIELD_GET(AIROHA_RXD4_EN7523_PPE_CPU_REASON, msg1);
++			reason = (u32)FIELD_GET(AIROHA_RXD4_EN7523_PPE_CPU_REASON, msg1);
+ 		} else {
+ 			hash = FIELD_GET(AIROHA_RXD4_FOE_ENTRY, msg1);
+ 			if (hash != AIROHA_RXD4_FOE_ENTRY)
+@@ -1120,6 +1182,42 @@
+ 			airoha_ppe_check_skb(&eth->ppe->dev, q->skb, hash,
+ 					     false);
+ 
++		if (en7523_wifi_fastpath && airoha_is_7523(eth) &&
++		    reason == AIROHA_EN7523_REASON_HIT_BIND_CPU) {
++			struct net_device *fwd =
++				airoha_ppe_en7523_fwd_dev(eth->ppe, hash);
++
++			if (fwd && netif_running(fwd)) {
++				static atomic_t dbg_multi_fp = ATOMIC_INIT(0);
++
++				skb_push(q->skb, ETH_HLEN);
++				skb_reset_mac_header(q->skb);
++				q->skb->dev = fwd;
++				q->skb->protocol = eth_hdr(q->skb)->h_proto;
++				skb_set_network_header(q->skb, ETH_HLEN);
++				if (en7523_wifi_fastpath == 4 &&
++				    q->skb->len > 200 &&
++				    atomic_inc_return(&dbg_multi_fp) <= 16)
++					pr_info("en7523 fp multi: hash 0x%x len %u dst %pM src %pM\n",
++						hash, q->skb->len,
++						eth_hdr(q->skb)->h_dest,
++						eth_hdr(q->skb)->h_source);
++				dev_queue_xmit(q->skb);
++				q->skb = NULL;
++				done++;
++				continue;
++			}
++
++			if (en7523_wifi_fastpath == 4 && q->skb->len > 200) {
++				static atomic_t dbg_multi_nofwd = ATOMIC_INIT(0);
++
++				if (atomic_inc_return(&dbg_multi_nofwd) <= 16)
++					pr_info("en7523 fp multi skip: hash 0x%x reason 0x%x len %u fwd %s\n",
++						hash, reason, q->skb->len,
++						fwd ? fwd->name : "NULL");
++			}
++		}
++
+ 		done++;
+ 		napi_gro_receive(&q->napi, q->skb);
+ 		q->skb = NULL;
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -550,6 +550,7 @@
+ 	 * through a wireless interface (PPE delivers it to the CPU).
+ 	 */
+ 	struct net_device *fwd_dev;
++	u32 fwd_slot;
+ 
+ 	/* Must be last --ends in a flexible-array member. */
+ 	struct airoha_foe_entry data;
+@@ -659,8 +660,10 @@
+ 	struct hlist_head *foe_flow;
+ 	u16 *foe_check_time;
+ 
+-	/* EN7523 WiFi fast path: FOE index -> wireless egress device */
+-	struct net_device __rcu **fwd_dev;
++	/* EN7523 WiFi fast path: FOE index -> owner flow entry */
++	struct airoha_flow_table_entry __rcu **fwd_owner;
++	/* FOE index -> last WiFi egress dev (kept across flow teardown) */
++	struct net_device __rcu **fwd_dev_cache;
+ 
+ 	struct airoha_foe_stats *foe_stats;
+ 	dma_addr_t foe_stats_dma;
+@@ -820,6 +823,7 @@
+ 
+ extern struct mutex flow_offload_mutex;
+ struct net_device *airoha_ppe_en7523_fwd_dev(struct airoha_ppe *ppe, u32 hash);
++struct airoha_flow_table_entry *airoha_ppe_en7523_fwd_owner(struct airoha_ppe *ppe, u32 hash);
+ extern int en7523_wifi_fastpath;
+ 
+ static inline struct airoha_qdma *
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -81,12 +81,97 @@
+ }
+ 
+ /* Caller holds rcu_read_lock (NAPI context). */
++struct airoha_flow_table_entry *
++airoha_ppe_en7523_fwd_owner(struct airoha_ppe *ppe, u32 hash)
++{
++	if (!ppe->fwd_owner || hash >= airoha_ppe_get_total_num_entries(ppe))
++		return NULL;
++
++	return rcu_dereference(ppe->fwd_owner[hash]);
++}
++
++/* Caller holds rcu_read_lock (NAPI context). */
+ struct net_device *airoha_ppe_en7523_fwd_dev(struct airoha_ppe *ppe, u32 hash)
+ {
+-	if (!ppe->fwd_dev || hash >= airoha_ppe_get_total_num_entries(ppe))
++	struct airoha_flow_table_entry *owner;
++	struct net_device *dev = NULL;
++
++	if (!ppe->fwd_owner || hash >= airoha_ppe_get_total_num_entries(ppe))
+ 		return NULL;
+ 
+-	return rcu_dereference(ppe->fwd_dev[hash]);
++	owner = rcu_dereference(ppe->fwd_owner[hash]);
++	if (owner)
++		dev = READ_ONCE(owner->fwd_dev);
++
++	if (!dev && ppe->fwd_dev_cache) {
++		struct net_device *cached = rcu_dereference(ppe->fwd_dev_cache[hash]);
++
++		if (cached) {
++			static atomic_t dbg_cache = ATOMIC_INIT(0);
++
++			if (en7523_wifi_fastpath == 4 &&
++			    atomic_inc_return(&dbg_cache) <= 16)
++				pr_info("en7523 fp cache hit: hash 0x%x dev %s\n",
++					hash, cached->name);
++			dev = cached;
++		}
++	}
++
++	return dev;
++}
++
++/* Caller holds ppe_lock or has exclusive ownership during setup. */
++static void airoha_ppe_en7523_set_fwd_owner(struct airoha_ppe *ppe,
++					    struct airoha_flow_table_entry *e,
++					    u32 hash)
++{
++	struct airoha_flow_table_entry *old;
++	static atomic_t dbg_replace = ATOMIC_INIT(0);
++
++	if (!ppe->fwd_owner || hash == 0xffff)
++		return;
++
++	if (e->fwd_slot != 0xffff && e->fwd_slot != hash &&
++	    rcu_access_pointer(ppe->fwd_owner[e->fwd_slot]) == e)
++		RCU_INIT_POINTER(ppe->fwd_owner[e->fwd_slot], NULL);
++
++	old = rcu_access_pointer(ppe->fwd_owner[hash]);
++	if (en7523_wifi_fastpath == 4 && old && old != e &&
++	    (old->fwd_dev || e->fwd_dev) &&
++	    atomic_inc_return(&dbg_replace) <= 16)
++		pr_info("en7523 fp owner replace: hash 0x%x old_type %d old_fwd %s new_fwd %s\n",
++			hash, (int)old->type, old->fwd_dev ? "yes" : "no",
++			e->fwd_dev ? "yes" : "no");
++
++	rcu_assign_pointer(ppe->fwd_owner[hash], e);
++	e->fwd_slot = hash;
++
++	if (ppe->fwd_dev_cache && e->fwd_dev) {
++		struct net_device *olddev;
++
++		olddev = rcu_dereference_protected(ppe->fwd_dev_cache[hash],
++						   lockdep_is_held(&ppe_lock));
++		if (olddev != e->fwd_dev) {
++			dev_hold(e->fwd_dev);
++			rcu_assign_pointer(ppe->fwd_dev_cache[hash], e->fwd_dev);
++		}
++	}
++}
++
++/* Clear only if this entry is still the owner of its current FOE slot;
++ * another flow with the same hash may have replaced it.
++ */
++static void airoha_ppe_en7523_clear_fwd_owner(struct airoha_ppe *ppe,
++					      struct airoha_flow_table_entry *e)
++{
++	u32 slot = e->fwd_slot;
++
++	if (!ppe->fwd_owner || slot == 0xffff)
++		return;
++
++	if (rcu_access_pointer(ppe->fwd_owner[slot]) == e)
++		RCU_INIT_POINTER(ppe->fwd_owner[slot], NULL);
++	e->fwd_slot = 0xffff;
+ }
+ 
+ bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index)
+@@ -952,8 +1037,7 @@
+ 					     struct airoha_flow_table_entry *e)
+ {
+ 	spin_lock_bh(&ppe_lock);
+-	if (e->fwd_dev && ppe->fwd_dev && e->hash != 0xffff)
+-		RCU_INIT_POINTER(ppe->fwd_dev[e->hash], NULL);
++	airoha_ppe_en7523_clear_fwd_owner(ppe, e);
+ 
+ 	if (e->type == FLOW_TYPE_L2)
+ 		airoha_ppe_foe_remove_l2_flow(ppe, e);
+@@ -1113,12 +1197,10 @@
+ 
+ 			airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan);
+ 			commit_done = true;
+-			if (e->fwd_dev && ppe->fwd_dev) {
+-				if (e->hash != 0xffff && e->hash != hash)
+-					RCU_INIT_POINTER(ppe->fwd_dev[e->hash], NULL);
+-				rcu_assign_pointer(ppe->fwd_dev[hash], e->fwd_dev);
+-			}
++			if (e->hash != 0xffff && e->hash != hash)
++				airoha_ppe_en7523_clear_fwd_owner(ppe, e);
+ 			e->hash = hash;
++			airoha_ppe_en7523_set_fwd_owner(ppe, e, hash);
+ 		}
+ 	}
+ 
+@@ -1218,6 +1300,8 @@
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 	hlist_add_head(&e->list, &ppe->foe_flow[hash]);
++	if (airoha_is_7523(ppe->eth))
++		airoha_ppe_en7523_set_fwd_owner(ppe, e, hash);
+ 	spin_unlock_bh(&ppe_lock);
+ 
+ 	/* Commit directly: EN7523 does not reliably kick CPU with UNBIND_RATE_REACHED. */
+@@ -1447,6 +1531,16 @@
+ 		}
+ 	}
+ 
++	if (!odev && airoha_is_7523(eth) && READ_ONCE(en7523_wifi_fastpath)) {
++		static atomic_t dbg_no_odev = ATOMIC_INIT(0);
++
++		if (en7523_wifi_fastpath == 4 &&
++		    atomic_inc_return(&dbg_no_odev) <= 16)
++			pr_info("en7523 flow reject no odev: dst %pM src %pM l4 %d\n",
++				data.eth.h_dest, data.eth.h_source, l4proto);
++		return -EOPNOTSUPP;
++	}
++
+ 	if (odev) {
+ 		struct airoha_wdma_info winfo = {};
+ 
+@@ -1538,6 +1632,7 @@
+ 		return -ENOMEM;
+ 
+ 	e->cookie = f->cookie;
++	e->fwd_slot = 0xffff;
+ 	memcpy(&e->data, &hwe, sizeof(e->data));
+ 	if (airoha_is_7523(eth) && odev && odev->ieee80211_ptr) {
+ 		e->fwd_dev = odev;
+@@ -1548,9 +1643,6 @@
+ 	if (err)
+ 		goto free_entry;
+ 
+-	if (e->fwd_dev && eth->ppe->fwd_dev && e->hash != 0xffff)
+-		rcu_assign_pointer(eth->ppe->fwd_dev[e->hash], e->fwd_dev);
+-
+ 	err = rhashtable_insert_fast(&eth->flow_table, &e->node,
+ 				     airoha_flow_table_params);
+ 	if (err < 0)
+@@ -1560,6 +1652,8 @@
+ 
+ remove_foe_entry:
+ 	airoha_ppe_foe_flow_remove_entry(eth->ppe, e);
++	if (e->fwd_dev)
++		synchronize_net();
+ free_entry:
+ 	if (e->fwd_dev)
+ 		dev_put(e->fwd_dev);
+@@ -1973,9 +2067,14 @@
+ 	memset(ppe->foe, 0, foe_size);
+ 
+ 	if (airoha_is_7523(eth)) {
+-		ppe->fwd_dev = devm_kcalloc(eth->dev, ppe_num_entries,
+-					    sizeof(*ppe->fwd_dev), GFP_KERNEL);
+-		if (!ppe->fwd_dev)
++		ppe->fwd_owner = devm_kcalloc(eth->dev, ppe_num_entries,
++					      sizeof(*ppe->fwd_owner), GFP_KERNEL);
++		if (!ppe->fwd_owner)
++			return -ENOMEM;
++		ppe->fwd_dev_cache = devm_kcalloc(eth->dev, ppe_num_entries,
++						  sizeof(*ppe->fwd_dev_cache),
++						  GFP_KERNEL);
++		if (!ppe->fwd_dev_cache)
+ 			return -ENOMEM;
+ 	}
+ 

@@ -1,0 +1,15 @@
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1065,7 +1065,10 @@
+ 		q->page_pool = NULL;
+ 		return err;
+ 	}
+ 
+-	q->buf_size = lro_q ? pp_params.max_len : pp_params.max_len / 2;
++	/* EN7523: one whole page per RX descriptor. The old max_len/2 split
++	 * paired 2048B frags with page_pool_put_full_page(), underflowing
++	 * pp_ref_count and corrupting the pool under load. */
++	q->buf_size = pp_params.max_len;
+ 	q->ndesc = ndesc;
+ 	netif_napi_add(eth->napi_dev, &q->napi, airoha_qdma_rx_napi_poll);
+ 

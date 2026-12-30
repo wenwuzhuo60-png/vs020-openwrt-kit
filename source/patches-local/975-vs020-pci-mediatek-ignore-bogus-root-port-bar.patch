@@ -1,0 +1,25 @@
+--- a/drivers/pci/quirks.c
++++ b/drivers/pci/quirks.c
+@@ -6407,3 +6407,22 @@
+ DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_GLI, 0x9750, pci_mask_replay_timer_timeout);
+ DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_GLI, 0x9755, pci_mask_replay_timer_timeout);
+ #endif
++
++/*
++ * VS020/EN7523: the integrated PCIe root ports (14c3:0810/0811) expose a
++ * bogus 64-bit BAR0 that sizes to 8GB.  pci_enable_resources() fails with
++ * -EINVAL, so the pcieport driver never enables the root port and leaves
++ * Memory Space Decode clear on the bridge.  Downstream MT7916 MMIO/MCU
++ * accesses then time out and WiFi fails to probe.  Drop the bogus BAR so
++ * pcieport can bind and enable the bridge normally.
++ */
++static void quirk_mediatek_pcie_root_port_bar(struct pci_dev *dev)
++{
++	dev->resource[0].start = 0;
++	dev->resource[0].end = 0;
++	dev->resource[0].flags = 0;
++}
++DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_MEDIATEK, 0x0810,
++			 quirk_mediatek_pcie_root_port_bar);
++DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_MEDIATEK, 0x0811,
++			 quirk_mediatek_pcie_root_port_bar);

@@ -32,30 +32,33 @@
 	};
 
 	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
 		qdma0_buf: qdma0-buf@87000000 {
 			no-map;
-			reg = <0x87000000 0x02000000>;
+			reg = <0x87000000 0x00800000>;
 		};
 
 		qdma1_buf: qdma1-buf@89000000 {
 			no-map;
-			reg = <0x89000000 0x01000000>;
+			reg = <0x89000000 0x00400000>;
+		};
+
+		/* NPU RV32 firmware + packet buffers (4MB, same geometry as Airoha XX230v) */
+		npu_binary: npu-binary@84000000 {
+			no-map;
+			reg = <0x84000000 0x00400000>;
+		};
+
+		/* OpenNPU KITE packet pool: 5600 x 4K software buffer IDs */
+		npu_pkt: npu-pkt@84d00000 {
+			no-map;
+			reg = <0x84d00000 0x01600000>;
 		};
 	};
 
-	npu: npu@1e800000 {
-		compatible = "econet,ecnt-npu";
-		reg = <0x1e800000 0x60000>, <0x1e900000 0x313000>;
-		memory-region = <&npu_binary>;
-		clocks = <&scu EN7523_CLK_NPU>;
-		clock-names = "npu";
-		resets = <&scu EN7523_NPU_RST>;
-		reset-names = "npu";
-		interrupts = <0x00 0x76 0x04>, <0x00 0x77 0x04>,
-			     <0x00 0x78 0x04>, <0x00 0x79 0x04>,
-			     <0x00 0x7a 0x04>, <0x00 0x7b 0x04>,
-			     <0x00 0x7d 0x04>;
-	};
 
 	/*
 	 * SoC GPIO LEDs verified on hardware:
@@ -132,6 +135,54 @@
 	};
 
 	/*
+	 * EN7523 NPU (V1, 4 cores). IRQ order expected by the mainline
+	 * airoha-npu driver: mailbox first, then the 6 WLAN lines.
+	 * EN7523 has no per-core watchdog IRQs.
+	 */
+	wed0: wed@1fa02000 {
+		compatible = "airoha,en7523-wed", "syscon";
+		reg = <0x1fa02000 0xb00>,
+		      <0x1fa06000 0x400>;
+		reg-names = "wed", "wdma";
+
+		interrupts = <GIC_SPI 67 IRQ_TYPE_LEVEL_HIGH>,
+		             <GIC_SPI 69 IRQ_TYPE_LEVEL_HIGH>,
+		             <GIC_SPI 70 IRQ_TYPE_LEVEL_HIGH>,
+		             <GIC_SPI 71 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "wed", "wdma-port0",
+		                  "wdma-port1", "wdma-woe";
+	};
+
+	wed1: wed@1fa03000 {
+		compatible = "airoha,en7523-wed", "syscon";
+		reg = <0x1fa03000 0xb00>,
+		      <0x1fa06400 0x400>;
+		reg-names = "wed", "wdma";
+
+		interrupts = <GIC_SPI 68 IRQ_TYPE_LEVEL_HIGH>,
+		             <GIC_SPI 72 IRQ_TYPE_LEVEL_HIGH>,
+		             <GIC_SPI 73 IRQ_TYPE_LEVEL_HIGH>,
+		             <GIC_SPI 74 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "wed", "wdma-port0",
+		                  "wdma-port1", "wdma-woe";
+	};
+
+	npu: npu@1e900000 {
+		compatible = "airoha,en7523-npu";
+		reg = <0x1e900000 0x313000>;
+		interrupts = <GIC_SPI 125 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 118 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 119 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 120 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 121 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 122 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 123 IRQ_TYPE_LEVEL_HIGH>;
+		memory-region = <&npu_binary>, <&npu_pkt>;
+		memory-region-names = "binary", "pkt";
+		status = "okay";
+	};
+
+	/*
 	 * Ethernet and switch nodes. Initially disabled here; enabled via
 	 * status="okay" references at the bottom of this file.
 	 */
@@ -168,6 +219,9 @@
 
 		memory-region = <&qdma0_buf>, <&qdma1_buf>;
 		memory-region-names = "qdma0-buf", "qdma1-buf";
+
+		airoha,npu = <&npu>;
+		airoha,wed = <&wed0>, <&wed1>;
 
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -295,8 +349,8 @@
 			compatible = "mediatek,mt76";
 			reg = <0x0000 0 0 0 0>;
 
-			airoha,npu = <&npu>;
 			airoha,eth = <&eth>;
+			airoha,npu = <&npu>;
 
 			nvmem-cells = <&mt7916_eeprom_factory>;
 			nvmem-cell-names = "eeprom";
@@ -365,6 +419,12 @@
 		partition@3900000 {
 			label = "thirdpart";
 			reg = <0x03900000 0x00800000>;
+		};
+
+		/* Unpartitioned tail area: 45MB before eeprom, probe/use as extra data */
+		partition@4100000 {
+			label = "extra";
+			reg = <0x04100000 0x02d00000>;
 		};
 
 		/* MT7916 calibration EEPROM: vendor reserved area base 0x6dc0000 + 0x4c000 */
